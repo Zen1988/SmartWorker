@@ -1,0 +1,75 @@
+# SmartWorker Example Configuration
+# Copy to smartworker.toml and adjust hosts, pools, and environment variables.
+
+[general]
+db_path = "smartworker.db"
+require_quiet_window = true
+
+[networker]
+# backend: "auto" (tries REST first, falls back to CLI), "rest", "cli", or "mock"
+backend = "auto"
+host = "nw-server.corp.local"
+rest_port = 9090
+username = "administrator"
+password_env = "NW_PASSWORD"
+verify_ssl = false
+timeout_sec = 30
+# CLI options (used when backend = "cli" or REST fallback triggers)
+cli_via_ssh = false
+ssh_user = "root"
+# ssh_key_path = "/home/backupops/.ssh/id_ed25519"
+cli_bin_dir = ""
+
+[[data_domains]]
+name = "dd01"
+host = "dd01.corp.local"
+# backend: "auto" (tries DD REST API first, falls back to SSH), "rest", "ssh", or "mock"
+backend = "auto"
+rest_port = 3009
+username = "sysadmin"
+password_env = "DD01_PASSWORD"
+verify_ssl = false
+ssh_user = "sysadmin"
+default_pool = "DD01_Backup_Pool"
+
+[[data_domains]]
+name = "dd02"
+host = "dd02.corp.local"
+backend = "auto"
+rest_port = 3009
+username = "sysadmin"
+password_env = "DD02_PASSWORD"
+verify_ssl = false
+ssh_user = "sysadmin"
+default_pool = "DD02_Backup_Pool"
+
+[steering]
+# Trigger steering when effective source DD usage >= 85% and target DD <= 70%
+source_high_water_pct = 85.0
+source_target_after_move_pct = 78.0
+target_eligible_max_pct = 70.0
+target_max_after_move_pct = 80.0
+# Cold-start conservative projection factors for target DD
+cold_start_local_comp_ratio = 2.2
+steady_state_dedup_ratio = 6.0
+projection_safety_margin = 1.10
+cooldown_days = 14
+skip_anomalous_workflows = true
+allow_clone_conflict_move = false
+
+[growth]
+min_history_points = 3
+lookback_fulls = 10
+jump_pct_threshold = 20.0
+jump_abs_gib_threshold = 50.0
+dedup_drop_pct_threshold = 35.0
+top_contributors_limit = 10
+enable_cfi_drilldown = true
+
+[retry]
+enabled = true
+max_retries_per_job_per_day = 1
+retry_lookback_hours = 24
+allowed_hours_start = 0
+allowed_hours_end = 23
+rules_file = "retry_rules.example.json"

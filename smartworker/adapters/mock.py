@@ -1,0 +1,319 @@
+"""Deterministic realistic simulator for NetWorker + Data Domain.
+
+Allows running `smartworker run --mock --dry-run` (and `--apply`) to inspect every
+calculation, rule decision, growth anomaly, file drill-down, and steering outcome
+without requiring live enterprise servers.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+from smartworker.adapters.base import DataDomainAdapter, NetWorkerAdapter
+from smartworker.models import (
+    DataDomainStatus,
+    FailedJob,
+    FileIndexEntry,
+    SavesetRecord,
+    WorkflowTree,
+)
+
+GIB = 1024 ** 3
+
+
+class MockEnvironment:
+    """Shared mutable simulated NetWorker + 2x Data Domain world."""
+
+    def __init__(self, now: datetime | None = None) -> None:
+        self.now = now or datetime.now(timezone.utc)
+        self.active_jobs = 0
+
+        # DD01 is at 88.5% (with 1,500 GiB cleanable -> 87.0% effective >= 85% trigger!)
+        # DD02 is at 68.0% (<= 70% eligible target, ceiling 80%!)
+        self.data_domains: dict[str, DataDomainStatus] = {
+            "dd01": DataDomainStatus(
+                name="dd01",
+                total_gib=100_000.0,
+                used_gib=88_500.0,
+                cleanable_gib=1_500.0,
+                status="healthy",
+                last_clean_at=self.now - timedelta(days=3),
+                clean_running=False,
+                mtree_usage_gib={
+                    "/data/col1/nw_dd01_erp": 26_000.0,
+                    "/data/col1/nw_dd01_web": 9_000.0,
+                    "/data/col1/nw_dd01_vm": 14_000.0,
+                },
+                source_backend="mock",
+            ),
+            "dd02": DataDomainStatus(
+                name="dd02",
+                total_gib=100_000.0,
+                used_gib=68_000.0,
+                cleanable_gib=500.0,
+                status="healthy",
+                last_clean_at=self.now - timedelta(days=2),
+                clean_running=False,
+                mtree_usage_gib={"/data/col1/nw_dd02_archive": 68_000.0},
+                source_backend="mock",
+            ),
+        }
+
+        # Five workflow trees on DD01 demonstrating every steering edge case:
+        # 1) wf_erp_oracle: ELEPHANT job -> moving to DD02 would push DD02 > 80% -> SKIP_TARGET_CEILING!
+        # 2) wf_app_files:  Had abnormal +260 GiB dump spike -> SKIP_ANOMALY_BLOAT!
+        # 3) wf_core_ccr:   Already clones to dd02 -> SKIP_CLONE_CONFLICT!
+        # 4) wf_web_tier:   Short retention (14d), clean, fits comfortably on dd02 -> SELECTED!
+        # 5) wf_vm_branch:  Medium retention (21d), clean, finishes bringing dd01 below 78% -> SELECTED!
+        self.workflows: list[WorkflowTree] = [
+            WorkflowTree(
+                policy_name="Prod_DB",
+                workflow_name="wf_erp_oracle",
+                action_name="backup",
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                clients=["erp-db-01.corp.local"],
+                retention_days=14,
+                latest_full_logical_gib=24_000.0,
+                daily_incr_logical_gib=600.0,
+                current_post_comp_gib=12_500.0,
+            ),
+            WorkflowTree(
+                policy_name="Prod_FS",
+                workflow_name="wf_app_files",
+                action_name="backup",
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                clients=["app01.corp.local"],
+                retention_days=14,
+                latest_full_logical_gib=680.0,
+                daily_incr_logical_gib=25.0,
+                current_post_comp_gib=2_200.0,
+            ),
+            WorkflowTree(
+                policy_name="Prod_CCR",
+                workflow_name="wf_core_ccr",
+                action_name="backup",
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                clients=["core-pay-01.corp.local"],
+                retention_days=14,
+                latest_full_logical_gib=4_000.0,
+                daily_incr_logical_gib=150.0,
+                current_post_comp_gib=3_500.0,
+                clone_dd="dd02",
+            ),
+            WorkflowTree(
+                policy_name="Prod_Web",
+                workflow_name="wf_web_tier",
+                action_name="backup",
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                clients=["web-01.corp.local", "web-02.corp.local"],
+                retention_days=14,
+                latest_full_logical_gib=6_500.0,
+                daily_incr_logical_gib=120.0,
+                current_post_comp_gib=5_200.0,
+            ),
+            WorkflowTree(
+                policy_name="Prod_VM",
+                workflow_name="wf_vm_branch",
+                action_name="backup",
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                clients=["vcenter01.corp.local"],
+                retention_days=21,
+                latest_full_logical_gib=5_500.0,
+                daily_incr_logical_gib=100.0,
+                current_post_comp_gib=4_500.0,
+            ),
+            WorkflowTree(
+                policy_name="Prod_Archive",
+                workflow_name="wf_dd02_steady",
+                action_name="backup",
+                pool_name="DD02_Backup_Pool",
+                target_dd="dd02",
+                clients=["arch-01.corp.local"],
+                retention_days=60,
+                latest_full_logical_gib=9_000.0,
+                daily_incr_logical_gib=80.0,
+                current_post_comp_gib=11_000.0,
+            ),
+        ]
+
+        # Failed jobs demonstrating transient retry vs. credential block vs. capacity block
+        self.failed_jobs: list[FailedJob] = [
+            FailedJob(
+                job_id="job-9001",
+                policy_name="Prod_Web",
+                workflow_name="wf_web_tier",
+                action_name="backup",
+                client="web-02.corp.local",
+                failed_at=self.now - timedelta(hours=3),
+                exit_code=1,
+                error_message="RPC error: Unable to contact nsrexecd on web-02.corp.local (timed out)",
+                log_excerpt="save: RPC error: connection reset by peer after 300s timeout",
+                target_dd="dd01",
+            ),
+            FailedJob(
+                job_id="job-9002",
+                policy_name="Prod_DB",
+                workflow_name="wf_erp_oracle",
+                action_name="backup",
+                client="erp-db-01.corp.local",
+                failed_at=self.now - timedelta(hours=4),
+                exit_code=1,
+                error_message="ORA-01017: invalid username/password; logon denied",
+                log_excerpt="RMAN-00554: initialization of internal recovery manager package failed\nORA-01017: invalid username/password",
+                target_dd="dd01",
+            ),
+            FailedJob(
+                job_id="job-9003",
+                policy_name="Prod_VM",
+                workflow_name="wf_vm_branch",
+                action_name="backup",
+                client="vm-win-app09",
+                failed_at=self.now - timedelta(hours=2),
+                exit_code=1,
+                error_message="vProxy error: Cannot create snapshot - VSS writer busy, retry later",
+                log_excerpt="VDDK snapshot quiesce timeout on vm-win-app09",
+                target_dd="dd01",
+            ),
+        ]
+
+        # Full backup history (last 5 weekly fulls) + latest full showing:
+        # - app01:/data steady ~400 GiB -> jumped to 680 GiB (+280 GiB, +70%) with CFI dump files!
+        # - vm:prod-analytics-02 steady linear growth ~500->530 -> jumped to 780 GiB (+240 GiB) on Hard Disk 2!
+        # - web-01:/var/www steady linear growth (normal, NOT flagged)
+        self.savesets: list[SavesetRecord] = []
+        base_days = [28, 21, 14, 7, 0]
+
+        app01_sizes = [400.0, 405.0, 402.0, 408.0, 680.0]
+        for idx, (d, sz) in enumerate(zip(base_days, app01_sizes)):
+            self.savesets.append(
+                SavesetRecord(
+                    ssid=f"ss-app01-{idx}",
+                    client="app01.corp.local",
+                    saveset_name="/data",
+                    level="full",
+                    completed_at=self.now - timedelta(days=d),
+                    logical_gib=sz,
+                    post_comp_gib=sz / 4.0 if idx < 4 else sz / 2.4,
+                    policy_name="Prod_FS",
+                    workflow_name="wf_app_files",
+                    target_dd="dd01",
+                    saveset_type="filesystem",
+                )
+            )
+
+        vm_sizes = [500.0, 510.0, 520.0, 530.0, 780.0]
+        for idx, (d, sz) in enumerate(zip(base_days, vm_sizes)):
+            hd2 = 300.0 + idx * 10.0 if idx < 4 else 570.0
+            self.savesets.append(
+                SavesetRecord(
+                    ssid=f"ss-vm02-{idx}",
+                    client="vcenter01.corp.local",
+                    saveset_name="vm:502a-prod-analytics-02:vcenter01.corp.local",
+                    level="full",
+                    completed_at=self.now - timedelta(days=d),
+                    logical_gib=sz,
+                    post_comp_gib=sz / 5.0,
+                    policy_name="Prod_VM",
+                    workflow_name="wf_vm_analytics",
+                    target_dd="dd02",
+                    saveset_type="vmware",
+                    vm_name="prod-analytics-02",
+                    vcenter="vcenter01.corp.local",
+                    cbt_enabled=True if idx < 4 else False,
+                    vmdk_sizes_gib={"Hard disk 1 (OS)": 200.0, "Hard disk 2 (Data)": hd2},
+                )
+            )
+
+        web_sizes = [300.0, 305.0, 310.0, 315.0, 320.0]
+        for idx, (d, sz) in enumerate(zip(base_days, web_sizes)):
+            self.savesets.append(
+                SavesetRecord(
+                    ssid=f"ss-web01-{idx}",
+                    client="web-01.corp.local",
+                    saveset_name="/var/www",
+                    level="full",
+                    completed_at=self.now - timedelta(days=d),
+                    logical_gib=sz,
+                    post_comp_gib=sz / 5.0,
+                    policy_name="Prod_Web",
+                    workflow_name="wf_web_tier",
+                    target_dd="dd01",
+                    saveset_type="filesystem",
+                )
+            )
+
+        # File index entries for app01:/data previous vs latest full
+        self.file_indexes: dict[str, list[FileIndexEntry]] = {
+            "ss-app01-3": [
+                FileIndexEntry("/data/app/bin/server", int(12 * GIB)),
+                FileIndexEntry("/data/db/ledger.dat", int(350 * GIB)),
+                FileIndexEntry("/data/logs/app.log", int(46 * GIB)),
+            ],
+            "ss-app01-4": [
+                FileIndexEntry("/data/app/bin/server", int(12 * GIB)),
+                FileIndexEntry("/data/db/ledger.dat", int(352 * GIB)),
+                FileIndexEntry("/data/logs/app.log", int(88 * GIB)),
+                FileIndexEntry("/data/dumps/prod_debug_20261212.tar", int(228 * GIB)),
+            ],
+        }
+
+
+class MockNetWorkerAdapter(NetWorkerAdapter):
+    """NetWorker adapter backed by `MockEnvironment`."""
+
+    backend_name = "mock"
+
+    def __init__(self, env: MockEnvironment) -> None:
+        self.env = env
+        self.restarted_jobs: list[str] = []
+        self.steered_actions: list[tuple[str, str, str]] = []
+
+    def count_active_jobs(self) -> int:
+        return self.env.active_jobs
+
+    def list_failed_jobs(self, since: datetime) -> list[FailedJob]:
+        return [j for j in self.env.failed_jobs if j.failed_at >= since]
+
+    def list_workflow_trees(self) -> list[WorkflowTree]:
+        return list(self.env.workflows)
+
+    def list_recent_full_savesets(self, since: datetime) -> list[SavesetRecord]:
+        return [s for s in self.env.savesets if s.completed_at >= since]
+
+    def get_file_index_entries(
+        self, client: str, saveset_name: str, ssid: str
+    ) -> list[FileIndexEntry]:
+        return list(self.env.file_indexes.get(ssid, []))
+
+    def restart_failed_job(self, job: FailedJob) -> tuple[bool, str]:
+        self.restarted_jobs.append(job.job_id)
+        return True, f"[MOCK] Restarted failed action for {job.tree_id if hasattr(job, 'tree_id') else job.workflow_name} (client={job.client})"
+
+    def steer_workflow(
+        self, tree: WorkflowTree, target_pool: str, target_dd: str
+    ) -> tuple[bool, str]:
+        for wf in self.env.workflows:
+            if wf.tree_id == tree.tree_id:
+                wf.pool_name = target_pool
+                wf.target_dd = target_dd
+                self.steered_actions.append((tree.tree_id, target_pool, target_dd))
+                return True, f"[MOCK] Steered {tree.tree_id} -> pool={target_pool}, dd={target_dd}"
+        return False, f"[MOCK] Workflow {tree.tree_id} not found"
+
+
+class MockDataDomainAdapter(DataDomainAdapter):
+    """Data Domain adapter backed by `MockEnvironment`."""
+
+    backend_name = "mock"
+
+    def __init__(self, env: MockEnvironment, name: str) -> None:
+        self.env = env
+        self.name = name
+
+    def get_status(self) -> DataDomainStatus:
+        return self.env.data_domains[self.name]

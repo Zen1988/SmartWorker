@@ -1,0 +1,193 @@
+"""Main daily SmartWorker pipeline orchestrator."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from smartworker.adapters.base import DataDomainAdapter, NetWorkerAdapter
+from smartworker.config import SmartWorkerConfig
+from smartworker.db import StateStore
+from smartworker.engines.growth_engine import detect_growth_anomalies
+from smartworker.engines.reconciler import reconcile_state
+from smartworker.engines.retry_engine import evaluate_and_retry_jobs
+from smartworker.engines.steering_engine import evaluate_and_steer
+from smartworker.models import RunReport, SavesetRecord, WorkflowTree
+
+
+def _enrich_workflow_sizes(
+    workflows: list[WorkflowTree],
+    savesets: list[SavesetRecord],
+    local_comp_ratio: float,
+) -> None:
+    """Populate missing workflow logical/post-comp sizes from recent full savesets."""
+    latest_by_wf_obj: dict[tuple[str, str], SavesetRecord] = {}
+    for ss in savesets:
+        if not ss.workflow_name or ss.level not in ("full", "synth_full"):
+            continue
+        key = (ss.workflow_name, ss.object_key)
+        prev = latest_by_wf_obj.get(key)
+        if prev is None or ss.completed_at > prev.completed_at:
+            latest_by_wf_obj[key] = ss
+
+    wf_logical: dict[str, float] = {}
+    wf_post_comp: dict[str, float] = {}
+    for (wf_name, _obj), ss in latest_by_wf_obj.items():
+        wf_logical[wf_name] = wf_logical.get(wf_name, 0.0) + ss.logical_gib
+        est_post = ss.post_comp_gib if ss.post_comp_gib is not None else (ss.logical_gib / max(local_comp_ratio, 1.0))
+        wf_post_comp[wf_name] = wf_post_comp.get(wf_name, 0.0) + est_post
+
+    for wf in workflows:
+        if wf.latest_full_logical_gib <= 0.0 and wf.workflow_name in wf_logical:
+            wf.latest_full_logical_gib = wf_logical[wf.workflow_name]
+        if wf.current_post_comp_gib <= 0.0 and wf.workflow_name in wf_post_comp:
+            wf.current_post_comp_gib = wf_post_comp[wf.workflow_name]
+
+
+class SmartWorkerOrchestrator:
+    """Runs the full daily healthcheck, retry, growth analysis, and DD steering pipeline."""
+
+    def __init__(
+        self,
+        cfg: SmartWorkerConfig,
+        store: StateStore,
+        nw: NetWorkerAdapter,
+        dd_adapters: list[DataDomainAdapter],
+    ) -> None:
+        self.cfg = cfg
+        self.store = store
+        self.nw = nw
+        self.dd_adapters = dd_adapters
+
+    def run(
+        self,
+        apply: bool = False,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> RunReport:
+        now_dt = now or datetime.now(timezone.utc)
+        mode = "apply" if apply else "dry_run"
+        run_id = f"run-{now_dt.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+        active_jobs = self.nw.count_active_jobs()
+        self.store.start_run(run_id=run_id, started_at=now_dt, mode=mode, active_jobs=active_jobs)
+
+        if self.cfg.require_quiet_window and active_jobs > 0 and not force:
+            reason = (
+                f"Quiet-window guard: {active_jobs} active backup job(s) currently running. "
+                "Re-run when idle or pass --force."
+            )
+            completed = datetime.now(timezone.utc)
+            self.store.finish_run(run_id, completed, aborted_reason=reason)
+            return RunReport(
+                run_id=run_id,
+                started_at=now_dt,
+                completed_at=completed,
+                mode=mode,
+                active_jobs_detected=active_jobs,
+                aborted_reason=reason,
+                dd_statuses=[],
+                drift_events=[],
+                reclaimed_pending_count=0,
+                retry_decisions=[],
+                growth_anomalies=[],
+                steering_evaluations=[],
+                dd_projections=[],
+            )
+
+        # 1. Pull live telemetry from Data Domains & NetWorker
+        dd_statuses = [dd.get_status() for dd in self.dd_adapters]
+        workflows = self.nw.list_workflow_trees()
+
+        retry_since = now_dt - timedelta(hours=self.cfg.retry.retry_lookback_hours)
+        failed_jobs = self.nw.list_failed_jobs(since=retry_since)
+
+        saveset_since = now_dt - timedelta(days=max(45, self.cfg.growth.lookback_fulls * 8))
+        full_savesets = self.nw.list_recent_full_savesets(since=saveset_since)
+
+        _enrich_workflow_sizes(
+            workflows,
+            full_savesets,
+            local_comp_ratio=self.cfg.steering.cold_start_local_comp_ratio,
+        )
+
+        self.store.record_dd_snapshots(run_id, now_dt, dd_statuses)
+
+        # 2. Reconcile live state vs SQLite (admin drift + pending reclaim maturation)
+        drift_events, matured_reclaims, active_pending_by_dd = reconcile_state(
+            store=self.store,
+            run_id=run_id,
+            now=now_dt,
+            dd_statuses=dd_statuses,
+            workflows=workflows,
+            apply=apply,
+        )
+
+        # 3. Full backup growth anomaly detection + targeted VM/CFI file drill-down
+        anomalies = detect_growth_anomalies(
+            nw=self.nw,
+            store=self.store,
+            live_savesets=full_savesets,
+            cfg=self.cfg.growth,
+            apply=apply,
+        )
+        if anomalies:
+            self.store.record_growth_anomalies(run_id, now_dt, anomalies)
+
+        # 4. Smart failure classification & auto-retry
+        retry_decisions = evaluate_and_retry_jobs(
+            nw=self.nw,
+            store=self.store,
+            failed_jobs=failed_jobs,
+            cfg=self.cfg.retry,
+            rules=self.cfg.retry_rules,
+            now=now_dt,
+            apply=apply,
+        )
+        if retry_decisions:
+            self.store.record_retry_decisions(run_id, mode, now_dt, retry_decisions)
+
+        # 5. Deterministic capacity-aware Data Domain steering & what-if simulation
+        steering_evals, dd_projections, notes = evaluate_and_steer(
+            nw=self.nw,
+            store=self.store,
+            dd_statuses=dd_statuses,
+            workflows=workflows,
+            active_pending_reclaim_by_dd=active_pending_by_dd,
+            anomalies=anomalies,
+            cfg=self.cfg.steering,
+            now=now_dt,
+            apply=apply,
+        )
+        if steering_evals:
+            self.store.record_steering_decisions(run_id, mode, now_dt, steering_evals)
+
+        completed_at = datetime.now(timezone.utc)
+        summary = {
+            "mode": mode,
+            "drift_events": len(drift_events),
+            "matured_reclaims": matured_reclaims,
+            "retries_planned_or_run": sum(1 for d in retry_decisions if d.decision == "RETRY"),
+            "retries_blocked_cred": sum(1 for d in retry_decisions if d.decision == "BLOCK_CREDENTIAL"),
+            "growth_anomalies": len(anomalies),
+            "steering_selected": sum(1 for e in steering_evals if e.decision == "SELECTED"),
+            "steering_skipped": sum(1 for e in steering_evals if e.decision != "SELECTED"),
+        }
+        self.store.finish_run(run_id, completed_at, aborted_reason=None, summary=summary)
+
+        return RunReport(
+            run_id=run_id,
+            started_at=now_dt,
+            completed_at=completed_at,
+            mode=mode,
+            active_jobs_detected=active_jobs,
+            aborted_reason=None,
+            dd_statuses=dd_statuses,
+            drift_events=drift_events,
+            reclaimed_pending_count=matured_reclaims,
+            retry_decisions=retry_decisions,
+            growth_anomalies=anomalies,
+            steering_evaluations=steering_evals,
+            dd_projections=dd_projections,
+            notes=notes,
+        )

@@ -1,0 +1,58 @@
+{
+  "rules": [
+    {
+      "rule_id": "CRED_ORACLE_AUTH",
+      "category": "credential_auth",
+      "pattern": "(ORA-01017|ORA-28000|ORA-28001)",
+      "description": "Oracle invalid credentials, locked, or expired account - NEVER RETRY"
+    },
+    {
+      "rule_id": "CRED_NSRAUTH",
+      "category": "credential_auth",
+      "pattern": "(nsrauth|gss\\s+legato\\s+authentication|certificate\\s+verification\\s+failed|peer\\s+information\\s+mismatch)",
+      "description": "NetWorker nsrauth or peer certificate mismatch - NEVER RETRY"
+    },
+    {
+      "rule_id": "CRED_AUTH_FAILED",
+      "category": "credential_auth",
+      "pattern": "(authentication\\s+failed|invalid\\s+user(name)?(\\s+or\\s+password)?|bad\\s+credentials)",
+      "description": "Authentication or invalid credentials failure - NEVER RETRY"
+    },
+    {
+      "rule_id": "CRED_LOGON_FAILURE",
+      "category": "credential_auth",
+      "pattern": "(logon\\s+failure|login\\s+failed\\s+for\\s+user|access\\s+is\\s+denied|permission\\s+denied)",
+      "description": "OS/DB/vCenter logon or permission denied - NEVER RETRY"
+    },
+    {
+      "rule_id": "CAP_DD_FULL",
+      "category": "capacity_full",
+      "pattern": "(no\\s+space\\s+left\\s+on\\s+device|filesystem\\s+is\\s+full|dd\\s+boost.*quota\\s+exceeded|waiting\\s+for\\s+1\\s+writable\\s+volume)",
+      "description": "Destination DD full or no writable volume - steer first instead of blind retry"
+    },
+    {
+      "rule_id": "CFG_MISSING_TARGET",
+      "category": "config_missing",
+      "pattern": "(no\\s+such\\s+file\\s+or\\s+directory|vm\\s+not\\s+found|client\\s+is\\s+not\\s+configured|unknown\\s+saveset)",
+      "description": "Static saveset path missing or VM deleted - fix config instead of retrying"
+    },
+    {
+      "rule_id": "TRANS_VSS_SNAPSHOT",
+      "category": "transient",
+      "pattern": "(vss.*(writer|snapshot).*(busy|retry|transient|timeout)|cannot\\s+create\\s+snapshot|quiesce.*timeout)",
+      "description": "Transient VSS or VMware snapshot contention - safe to retry"
+    },
+    {
+      "rule_id": "TRANS_VPROXY_BUSY",
+      "category": "transient",
+      "pattern": "(vproxy.*(busy|no\\s+available|hotadd\\s+slot)|max\\s+sessions\\s+reached|dd\\s+boost\\s+stream\\s+dropped)",
+      "description": "Transient vProxy or storage node session contention - safe to retry"
+    },
+    {
+      "rule_id": "TRANS_NETWORK_RPC",
+      "category": "transient",
+      "pattern": "(rpc\\s+error|connection\\s+reset\\s+by\\s+peer|timed?\\s*out|unable\\s+to\\s+contact\\s+nsrexecd|broken\\s+pipe)",
+      "description": "Transient network or RPC timeout - safe to retry"
+    }
+  ]
+}

@@ -1,0 +1,278 @@
+"""Dell EMC NetWorker REST API v3 adapter (nwrestapi)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import ssl
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any
+
+from smartworker.adapters.base import AdapterError, NetWorkerAdapter
+from smartworker.config import NetWorkerConfig
+from smartworker.models import (
+    FailedJob,
+    FileIndexEntry,
+    SavesetRecord,
+    WorkflowTree,
+)
+
+BYTES_PER_GIB = 1024.0 ** 3
+
+
+def _parse_nw_time(val: str | None) -> datetime:
+    if not val:
+        return datetime.now(timezone.utc)
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return datetime.now(timezone.utc)
+
+
+def _extract_dd_host_from_device_path(access_info: str) -> str:
+    """Extract DD short hostname from DD Boost path like 'dd01.corp.local:/nw/pool1'."""
+    if not access_info:
+        return ""
+    host = access_info.split(":", 1)[0].strip()
+    return host.split(".", 1)[0]
+
+
+def _parse_retention_days(val: str | int | None) -> int:
+    if isinstance(val, int):
+        return val
+    if not val:
+        return 30
+    text = str(val).strip().lower()
+    parts = text.split()
+    try:
+        num = int(parts[0])
+    except (ValueError, IndexError):
+        return 30
+    unit = parts[1] if len(parts) > 1 else "days"
+    if unit.startswith("week"):
+        return num * 7
+    if unit.startswith("month"):
+        return num * 30
+    if unit.startswith("year"):
+        return num * 365
+    return num
+
+
+class NetWorkerRestAdapter(NetWorkerAdapter):
+    """Adapter communicating with NetWorker REST API v3 on port 9090."""
+
+    backend_name = "rest"
+
+    def __init__(self, cfg: NetWorkerConfig, password: str) -> None:
+        self.cfg = cfg
+        self.password = password
+        self.base_url = f"https://{cfg.host}:{cfg.rest_port}/nwrestapi/v3/global"
+        self._ssl_ctx = ssl.create_default_context()
+        if not cfg.verify_ssl:
+            self._ssl_ctx.check_hostname = False
+            self._ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        expect_json: bool = True,
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        token = base64.b64encode(f"{self.cfg.username}:{self.password}".encode("utf-8")).decode("ascii")
+        headers = {
+            "Authorization": f"Basic {token}",
+            "Accept": "application/json" if expect_json else "text/plain",
+        }
+        data: bytes | None = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.cfg.timeout_sec, context=self._ssl_ctx) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                if not expect_json:
+                    return raw
+                return json.loads(raw) if raw.strip() else {}
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise AdapterError(f"NetWorker REST {method} {path} failed: {exc}") from exc
+
+    def count_active_jobs(self) -> int:
+        payload = self._request("GET", "/jobs?q=jobState:ACTIVE")
+        jobs = payload.get("jobs", [])
+        return len(jobs)
+
+    def list_failed_jobs(self, since: datetime) -> list[FailedJob]:
+        payload = self._request("GET", "/jobs?q=completionStatus:Failed")
+        results: list[FailedJob] = []
+        for item in payload.get("jobs", []):
+            failed_at = _parse_nw_time(item.get("endTime") or item.get("startTime"))
+            if failed_at < since:
+                continue
+            job_id = str(item.get("id", ""))
+            log_text = ""
+            if job_id:
+                try:
+                    log_text = str(self._request("GET", f"/jobs/{job_id}/log", expect_json=False))
+                except AdapterError:
+                    log_text = ""
+            results.append(
+                FailedJob(
+                    job_id=job_id,
+                    policy_name=str(item.get("policyName", "")),
+                    workflow_name=str(item.get("workflowName", "")),
+                    action_name=str(item.get("actionName", "")),
+                    client=str(item.get("clientHostname", item.get("name", ""))),
+                    failed_at=failed_at,
+                    exit_code=int(item.get("exitCode", 1) or 1),
+                    error_message=str(item.get("message", "")),
+                    log_excerpt=log_text[-4000:],
+                    target_dd="",
+                )
+            )
+        return results
+
+    def _build_pool_to_dd_map(self) -> dict[str, str]:
+        """Map NetWorker media pool name -> Data Domain short hostname via /devices."""
+        payload = self._request("GET", "/devices")
+        pool_map: dict[str, str] = {}
+        for dev in payload.get("devices", []):
+            access = str(dev.get("deviceAccessInformation", ""))
+            dd_name = _extract_dd_host_from_device_path(access)
+            if not dd_name:
+                continue
+            for pool in dev.get("pools", []) or []:
+                pool_map[str(pool)] = dd_name
+            if dev.get("pool"):
+                pool_map[str(dev["pool"])] = dd_name
+        return pool_map
+
+    def list_workflow_trees(self) -> list[WorkflowTree]:
+        pool_to_dd = self._build_pool_to_dd_map()
+        policies_resp = self._request("GET", "/protectionpolicies")
+        trees: list[WorkflowTree] = []
+
+        for pol in policies_resp.get("protectionPolicies", []):
+            pol_name = str(pol.get("name", ""))
+            wf_resp = self._request(
+                "GET", f"/protectionpolicies/{urllib.parse.quote(pol_name)}/workflows"
+            )
+            for wf in wf_resp.get("workflows", []):
+                wf_name = str(wf.get("name", ""))
+                actions = wf.get("actions", []) or []
+                clone_dd: str | None = None
+                for act in actions:
+                    act_data = act.get("actionSpecificData", {}) or {}
+                    if "clone" in act_data:
+                        clone_pool = act_data["clone"].get("destinationPool", "")
+                        if clone_pool in pool_to_dd:
+                            clone_dd = pool_to_dd[clone_pool]
+
+                for act in actions:
+                    act_data = act.get("actionSpecificData", {}) or {}
+                    backup = act_data.get("backup")
+                    if not backup:
+                        continue
+                    act_name = str(act.get("name", "backup"))
+                    traditional = backup.get("backupSpecificData", {}).get("traditional", {})
+                    pool_name = str(
+                        backup.get("destinationPool")
+                        or traditional.get("destinationPool")
+                        or ""
+                    )
+                    target_dd = pool_to_dd.get(pool_name, "")
+                    retention = _parse_retention_days(backup.get("retentionPeriod"))
+                    trees.append(
+                        WorkflowTree(
+                            policy_name=pol_name,
+                            workflow_name=wf_name,
+                            action_name=act_name,
+                            pool_name=pool_name,
+                            target_dd=target_dd,
+                            clients=list(wf.get("protectionGroups", []) or []),
+                            retention_days=retention,
+                            latest_full_logical_gib=0.0,
+                            daily_incr_logical_gib=0.0,
+                            current_post_comp_gib=0.0,
+                            clone_dd=clone_dd,
+                            is_running=str(wf.get("state", "")).lower() == "running",
+                        )
+                    )
+        return trees
+
+    def list_recent_full_savesets(self, since: datetime) -> list[SavesetRecord]:
+        payload = self._request("GET", "/backups?q=level:full")
+        records: list[SavesetRecord] = []
+        for item in payload.get("backups", []):
+            completed = _parse_nw_time(item.get("completionTime") or item.get("creationTime"))
+            if completed < since:
+                continue
+            size_obj = item.get("size", {})
+            size_bytes = float(size_obj.get("value", 0.0) if isinstance(size_obj, dict) else (size_obj or 0.0))
+            ss_name = str(item.get("name", ""))
+            is_vm = ss_name.startswith("vm:") or bool(item.get("vmInformation"))
+            vm_info = item.get("vmInformation", {}) or {}
+            records.append(
+                SavesetRecord(
+                    ssid=str(item.get("id", item.get("shortId", ""))),
+                    client=str(item.get("clientHostname", "")),
+                    saveset_name=ss_name,
+                    level=str(item.get("level", "full")).lower(),
+                    completed_at=completed,
+                    logical_gib=size_bytes / BYTES_PER_GIB,
+                    post_comp_gib=None,
+                    policy_name=str(item.get("policyName", "")),
+                    workflow_name=str(item.get("workflowName", "")),
+                    target_dd="",
+                    saveset_type="vmware" if is_vm else "filesystem",
+                    vm_name=vm_info.get("vmName") if is_vm else None,
+                    vcenter=vm_info.get("vCenterHostname") if is_vm else None,
+                )
+            )
+        return records
+
+    def get_file_index_entries(
+        self, client: str, saveset_name: str, ssid: str
+    ) -> list[FileIndexEntry]:
+        payload = self._request("GET", f"/backups/{urllib.parse.quote(ssid)}/files")
+        entries: list[FileIndexEntry] = []
+        for item in payload.get("files", []):
+            entries.append(
+                FileIndexEntry(
+                    path=str(item.get("path", item.get("name", ""))),
+                    size_bytes=int(item.get("size", 0) or 0),
+                    mtime=_parse_nw_time(item.get("modifiedTime")) if item.get("modifiedTime") else None,
+                )
+            )
+        return entries
+
+    def restart_failed_job(self, job: FailedJob) -> tuple[bool, str]:
+        p = urllib.parse.quote(job.policy_name)
+        w = urllib.parse.quote(job.workflow_name)
+        self._request("POST", f"/protectionpolicies/{p}/workflows/{w}/op/restart", body={})
+        return True, f"REST restart issued for {job.policy_name}/{job.workflow_name}"
+
+    def steer_workflow(
+        self, tree: WorkflowTree, target_pool: str, target_dd: str
+    ) -> tuple[bool, str]:
+        p = urllib.parse.quote(tree.policy_name)
+        w = urllib.parse.quote(tree.workflow_name)
+        wf = self._request("GET", f"/protectionpolicies/{p}/workflows/{w}")
+        updated = False
+        for act in wf.get("actions", []) or []:
+            if act.get("name") == tree.action_name:
+                backup = (act.get("actionSpecificData") or {}).get("backup")
+                if backup is not None:
+                    backup["destinationPool"] = target_pool
+                    updated = True
+        if not updated:
+            return False, f"Action '{tree.action_name}' not found in workflow '{tree.workflow_name}'"
+        self._request("PUT", f"/protectionpolicies/{p}/workflows/{w}", body=wf)
+        return True, f"Updated {tree.tree_id} destinationPool -> {target_pool} ({target_dd})"

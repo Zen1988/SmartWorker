@@ -1,0 +1,616 @@
+"""SQLite persistent state store for SmartWorker."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from smartworker.models import (
+    DataDomainStatus,
+    DriftEvent,
+    GrowthAnomaly,
+    RetryDecision,
+    SavesetRecord,
+    SteeringCandidateEvaluation,
+    WorkflowTree,
+)
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    mode TEXT NOT NULL,
+    active_jobs_detected INTEGER NOT NULL DEFAULT 0,
+    aborted_reason TEXT,
+    summary_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS dd_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    dd_name TEXT NOT NULL,
+    total_gib REAL NOT NULL,
+    used_gib REAL NOT NULL,
+    used_pct REAL NOT NULL,
+    cleanable_gib REAL NOT NULL,
+    status TEXT NOT NULL,
+    last_clean_at TEXT,
+    clean_running INTEGER NOT NULL,
+    source_backend TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_state (
+    tree_id TEXT PRIMARY KEY,
+    policy_name TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    action_name TEXT NOT NULL,
+    pool_name TEXT NOT NULL,
+    target_dd TEXT NOT NULL,
+    clone_dd TEXT,
+    retention_days INTEGER NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    last_steered_at TEXT,
+    last_steered_from_dd TEXT,
+    steering_locked INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS drift_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    tree_id TEXT NOT NULL,
+    previous_dd TEXT NOT NULL,
+    live_dd TEXT NOT NULL,
+    previous_pool TEXT NOT NULL,
+    live_pool TEXT NOT NULL,
+    note TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pending_reclaims (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tree_id TEXT NOT NULL,
+    source_dd TEXT NOT NULL,
+    target_dd TEXT NOT NULL,
+    moved_at TEXT NOT NULL,
+    expected_expiry_at TEXT NOT NULL,
+    expected_reclaim_gib REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', -- pending | reclaimed | superseded
+    resolved_at TEXT,
+    resolved_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS steering_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    tree_id TEXT NOT NULL,
+    source_dd TEXT NOT NULL,
+    target_dd TEXT NOT NULL,
+    target_pool TEXT,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    current_source_post_comp_gib REAL NOT NULL,
+    projected_target_add_gib REAL NOT NULL,
+    source_effective_pct_before REAL NOT NULL,
+    source_effective_pct_after REAL NOT NULL,
+    target_pct_before REAL NOT NULL,
+    target_pct_after REAL NOT NULL,
+    executed INTEGER NOT NULL DEFAULT 0,
+    execution_ok INTEGER,
+    execution_message TEXT
+);
+
+CREATE TABLE IF NOT EXISTS retry_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    tree_id TEXT NOT NULL,
+    client TEXT NOT NULL,
+    category TEXT NOT NULL,
+    matched_rule_id TEXT,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    executed INTEGER NOT NULL DEFAULT 0,
+    execution_ok INTEGER,
+    execution_message TEXT
+);
+
+CREATE TABLE IF NOT EXISTS saveset_history (
+    ssid TEXT PRIMARY KEY,
+    object_key TEXT NOT NULL,
+    client TEXT NOT NULL,
+    saveset_name TEXT NOT NULL,
+    saveset_type TEXT NOT NULL,
+    level TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    logical_gib REAL NOT NULL,
+    post_comp_gib REAL,
+    policy_name TEXT,
+    workflow_name TEXT,
+    target_dd TEXT,
+    vm_name TEXT,
+    cbt_enabled INTEGER,
+    vmdk_sizes_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_saveset_obj_time
+    ON saveset_history(object_key, level, completed_at);
+
+CREATE TABLE IF NOT EXISTS growth_anomalies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    client TEXT NOT NULL,
+    saveset_name TEXT NOT NULL,
+    saveset_type TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    target_dd TEXT NOT NULL,
+    anomaly_type TEXT NOT NULL,
+    latest_ssid TEXT NOT NULL,
+    previous_ssid TEXT,
+    actual_gib REAL NOT NULL,
+    expected_gib REAL NOT NULL,
+    delta_gib REAL NOT NULL,
+    delta_pct REAL NOT NULL,
+    reason TEXT NOT NULL,
+    contributors_json TEXT NOT NULL
+);
+"""
+
+
+def _iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+def _parse_iso(val: str | None) -> datetime | None:
+    if not val:
+        return None
+    dt = datetime.fromisoformat(val)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+class StateStore:
+    """SQLite-backed state & audit store for SmartWorker."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = str(db_path)
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA_SQL)
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # ---- Runs ----
+
+    def start_run(self, run_id: str, started_at: datetime, mode: str, active_jobs: int = 0) -> None:
+        self.conn.execute(
+            "INSERT INTO runs (run_id, started_at, mode, active_jobs_detected) VALUES (?, ?, ?, ?)",
+            (run_id, _iso(started_at), mode, active_jobs),
+        )
+        self.conn.commit()
+
+    def finish_run(
+        self,
+        run_id: str,
+        completed_at: datetime,
+        aborted_reason: str | None = None,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        self.conn.execute(
+            "UPDATE runs SET completed_at = ?, aborted_reason = ?, summary_json = ? WHERE run_id = ?",
+            (_iso(completed_at), aborted_reason, json.dumps(summary or {}), run_id),
+        )
+        self.conn.commit()
+
+    def list_recent_runs(self, limit: int = 10) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM runs ORDER BY started_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- DD Snapshots ----
+
+    def record_dd_snapshots(self, run_id: str, captured_at: datetime, statuses: list[DataDomainStatus]) -> None:
+        self.conn.executemany(
+            """
+            INSERT INTO dd_snapshots
+                (run_id, captured_at, dd_name, total_gib, used_gib, used_pct, cleanable_gib,
+                 status, last_clean_at, clean_running, source_backend)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    run_id,
+                    _iso(captured_at),
+                    s.name,
+                    s.total_gib,
+                    s.used_gib,
+                    s.used_pct,
+                    s.cleanable_gib,
+                    s.status,
+                    _iso(s.last_clean_at),
+                    1 if s.clean_running else 0,
+                    s.source_backend,
+                )
+                for s in statuses
+            ],
+        )
+        self.conn.commit()
+
+    # ---- Workflow State & Drift ----
+
+    def get_workflow_state(self, tree_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM workflow_state WHERE tree_id = ?", (tree_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_workflow_states(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM workflow_state ORDER BY tree_id").fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_workflow_state(
+        self,
+        wf: WorkflowTree,
+        seen_at: datetime,
+        steered_at: datetime | None = None,
+        steered_from_dd: str | None = None,
+    ) -> None:
+        existing = self.get_workflow_state(wf.tree_id)
+        if existing is None:
+            self.conn.execute(
+                """
+                INSERT INTO workflow_state
+                    (tree_id, policy_name, workflow_name, action_name, pool_name, target_dd,
+                     clone_dd, retention_days, last_seen_at, last_steered_at, last_steered_from_dd,
+                     steering_locked)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    wf.tree_id,
+                    wf.policy_name,
+                    wf.workflow_name,
+                    wf.action_name,
+                    wf.pool_name,
+                    wf.target_dd,
+                    wf.clone_dd,
+                    wf.retention_days,
+                    _iso(seen_at),
+                    _iso(steered_at),
+                    steered_from_dd,
+                    1 if wf.steering_locked else 0,
+                ),
+            )
+        else:
+            self.conn.execute(
+                """
+                UPDATE workflow_state
+                   SET policy_name = ?, workflow_name = ?, action_name = ?,
+                       pool_name = ?, target_dd = ?, clone_dd = ?, retention_days = ?,
+                       last_seen_at = ?,
+                       last_steered_at = COALESCE(?, last_steered_at),
+                       last_steered_from_dd = COALESCE(?, last_steered_from_dd),
+                       steering_locked = ?
+                 WHERE tree_id = ?
+                """,
+                (
+                    wf.policy_name,
+                    wf.workflow_name,
+                    wf.action_name,
+                    wf.pool_name,
+                    wf.target_dd,
+                    wf.clone_dd,
+                    wf.retention_days,
+                    _iso(seen_at),
+                    _iso(steered_at),
+                    steered_from_dd,
+                    1 if wf.steering_locked else 0,
+                    wf.tree_id,
+                ),
+            )
+        self.conn.commit()
+
+    def record_drift_event(self, run_id: str, ev: DriftEvent) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO drift_events
+                (run_id, detected_at, tree_id, previous_dd, live_dd, previous_pool, live_pool, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                _iso(ev.detected_at),
+                ev.tree_id,
+                ev.previous_dd,
+                ev.live_dd,
+                ev.previous_pool,
+                ev.live_pool,
+                ev.note,
+            ),
+        )
+        self.conn.commit()
+
+    # ---- Pending Reclaims ----
+
+    def add_pending_reclaim(
+        self,
+        tree_id: str,
+        source_dd: str,
+        target_dd: str,
+        moved_at: datetime,
+        expected_expiry_at: datetime,
+        expected_reclaim_gib: float,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO pending_reclaims
+                (tree_id, source_dd, target_dd, moved_at, expected_expiry_at, expected_reclaim_gib, status)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending')
+            """,
+            (
+                tree_id,
+                source_dd,
+                target_dd,
+                _iso(moved_at),
+                _iso(expected_expiry_at),
+                expected_reclaim_gib,
+            ),
+        )
+        self.conn.commit()
+
+    def list_pending_reclaims(self, source_dd: str | None = None, status: str = "pending") -> list[dict[str, Any]]:
+        if source_dd:
+            rows = self.conn.execute(
+                "SELECT * FROM pending_reclaims WHERE source_dd = ? AND status = ? ORDER BY moved_at",
+                (source_dd, status),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM pending_reclaims WHERE status = ? ORDER BY moved_at",
+                (status,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_pending_reclaim_gib(self, source_dd: str) -> float:
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(expected_reclaim_gib), 0.0) AS total FROM pending_reclaims WHERE source_dd = ? AND status = 'pending'",
+            (source_dd,),
+        ).fetchone()
+        return float(row["total"]) if row else 0.0
+
+    def resolve_pending_reclaim(self, reclaim_id: int, resolved_at: datetime, status: str, reason: str) -> None:
+        self.conn.execute(
+            "UPDATE pending_reclaims SET status = ?, resolved_at = ?, resolved_reason = ? WHERE id = ?",
+            (status, _iso(resolved_at), reason, reclaim_id),
+        )
+        self.conn.commit()
+
+    # ---- Steering Decisions ----
+
+    def record_steering_decisions(
+        self,
+        run_id: str,
+        mode: str,
+        decided_at: datetime,
+        decisions: list[SteeringCandidateEvaluation],
+    ) -> None:
+        self.conn.executemany(
+            """
+            INSERT INTO steering_decisions
+                (run_id, mode, decided_at, tree_id, source_dd, target_dd, target_pool,
+                 decision, reason, current_source_post_comp_gib, projected_target_add_gib,
+                 source_effective_pct_before, source_effective_pct_after,
+                 target_pct_before, target_pct_after, executed, execution_ok, execution_message)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    run_id,
+                    mode,
+                    _iso(decided_at),
+                    d.tree_id,
+                    d.source_dd,
+                    d.target_dd,
+                    d.target_pool,
+                    d.decision,
+                    d.reason,
+                    d.current_source_post_comp_gib,
+                    d.projected_target_add_gib,
+                    d.source_effective_pct_before,
+                    d.source_effective_pct_after,
+                    d.target_pct_before,
+                    d.target_pct_after,
+                    1 if d.executed else 0,
+                    None if d.execution_ok is None else (1 if d.execution_ok else 0),
+                    d.execution_message,
+                )
+                for d in decisions
+            ],
+        )
+        self.conn.commit()
+
+    # ---- Retry History ----
+
+    def count_executed_retries_since(self, job_id: str, tree_id: str, client: str, since: datetime) -> int:
+        row = self.conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM retry_history
+             WHERE mode = 'apply'
+               AND executed = 1
+               AND decided_at >= ?
+               AND (job_id = ? OR (tree_id = ? AND client = ?))
+            """,
+            (_iso(since), job_id, tree_id, client),
+        ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def record_retry_decisions(
+        self,
+        run_id: str,
+        mode: str,
+        decided_at: datetime,
+        decisions: list[RetryDecision],
+    ) -> None:
+        self.conn.executemany(
+            """
+            INSERT INTO retry_history
+                (run_id, mode, decided_at, job_id, tree_id, client, category,
+                 matched_rule_id, decision, reason, executed, execution_ok, execution_message)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    run_id,
+                    mode,
+                    _iso(decided_at),
+                    d.job_id,
+                    d.tree_id,
+                    d.client,
+                    d.category,
+                    d.matched_rule_id,
+                    d.decision,
+                    d.reason,
+                    1 if d.executed else 0,
+                    None if d.execution_ok is None else (1 if d.execution_ok else 0),
+                    d.execution_message,
+                )
+                for d in decisions
+            ],
+        )
+        self.conn.commit()
+
+    # ---- Saveset History & Growth Anomalies ----
+
+    def upsert_savesets(self, savesets: list[SavesetRecord]) -> None:
+        self.conn.executemany(
+            """
+            INSERT OR REPLACE INTO saveset_history
+                (ssid, object_key, client, saveset_name, saveset_type, level, completed_at,
+                 logical_gib, post_comp_gib, policy_name, workflow_name, target_dd, vm_name,
+                 cbt_enabled, vmdk_sizes_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    s.ssid,
+                    s.object_key,
+                    s.client,
+                    s.saveset_name,
+                    s.saveset_type,
+                    s.level,
+                    _iso(s.completed_at),
+                    s.logical_gib,
+                    s.post_comp_gib,
+                    s.policy_name,
+                    s.workflow_name,
+                    s.target_dd,
+                    s.vm_name,
+                    None if s.cbt_enabled is None else (1 if s.cbt_enabled else 0),
+                    json.dumps(s.vmdk_sizes_gib),
+                )
+                for s in savesets
+            ],
+        )
+        self.conn.commit()
+
+    def get_full_history(self, object_key: str, limit: int = 20) -> list[SavesetRecord]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM saveset_history
+             WHERE object_key = ? AND level IN ('full', 'synth_full')
+             ORDER BY completed_at ASC
+            """,
+            (object_key,),
+        ).fetchall()
+        records = [self._row_to_saveset(r) for r in rows]
+        return records[-limit:] if len(records) > limit else records
+
+    def has_any_saveset_history(self) -> bool:
+        row = self.conn.execute("SELECT COUNT(*) AS cnt FROM saveset_history").fetchone()
+        return bool(row and row["cnt"] > 0)
+
+    def _row_to_saveset(self, row: sqlite3.Row) -> SavesetRecord:
+        return SavesetRecord(
+            ssid=row["ssid"],
+            client=row["client"],
+            saveset_name=row["saveset_name"],
+            level=row["level"],
+            completed_at=_parse_iso(row["completed_at"]) or datetime.now(timezone.utc),
+            logical_gib=float(row["logical_gib"]),
+            post_comp_gib=None if row["post_comp_gib"] is None else float(row["post_comp_gib"]),
+            policy_name=row["policy_name"] or "",
+            workflow_name=row["workflow_name"] or "",
+            target_dd=row["target_dd"] or "",
+            saveset_type=row["saveset_type"] or "filesystem",
+            vm_name=row["vm_name"],
+            cbt_enabled=None if row["cbt_enabled"] is None else bool(row["cbt_enabled"]),
+            vmdk_sizes_gib=json.loads(row["vmdk_sizes_json"] or "{}"),
+        )
+
+    def record_growth_anomalies(self, run_id: str, detected_at: datetime, anomalies: list[GrowthAnomaly]) -> None:
+        self.conn.executemany(
+            """
+            INSERT INTO growth_anomalies
+                (run_id, detected_at, object_key, client, saveset_name, saveset_type,
+                 workflow_name, target_dd, anomaly_type, latest_ssid, previous_ssid,
+                 actual_gib, expected_gib, delta_gib, delta_pct, reason, contributors_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    run_id,
+                    _iso(detected_at),
+                    a.object_key,
+                    a.client,
+                    a.saveset_name,
+                    a.saveset_type,
+                    a.workflow_name,
+                    a.target_dd,
+                    a.anomaly_type,
+                    a.latest_ssid,
+                    a.previous_ssid,
+                    a.actual_gib,
+                    a.expected_gib,
+                    a.delta_gib,
+                    a.delta_pct,
+                    a.reason,
+                    json.dumps(
+                        [
+                            {
+                                "path": c.path,
+                                "previous_gib": c.previous_gib,
+                                "current_gib": c.current_gib,
+                                "delta_gib": c.delta_gib,
+                                "status": c.status,
+                            }
+                            for c in a.top_contributors
+                        ]
+                    ),
+                )
+                for a in anomalies
+            ],
+        )
+        self.conn.commit()
