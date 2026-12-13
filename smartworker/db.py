@@ -9,9 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from smartworker.models import (
+    CleanupDecision,
+    CloudTierDecision,
     DataDomainStatus,
     DriftEvent,
     GrowthAnomaly,
+    MaintenanceAction,
     RetryDecision,
     SavesetRecord,
     SteeringCandidateEvaluation,
@@ -167,6 +170,65 @@ CREATE TABLE IF NOT EXISTS growth_anomalies (
     delta_pct REAL NOT NULL,
     reason TEXT NOT NULL,
     contributors_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cleanup_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    ssid TEXT NOT NULL,
+    cloneid TEXT NOT NULL,
+    client TEXT NOT NULL,
+    saveset_name TEXT NOT NULL,
+    target_dd TEXT NOT NULL,
+    state TEXT NOT NULL,
+    age_hours REAL NOT NULL,
+    estimated_reclaim_gib REAL NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    executed INTEGER NOT NULL DEFAULT 0,
+    execution_ok INTEGER,
+    execution_message TEXT
+);
+
+CREATE TABLE IF NOT EXISTS maintenance_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    action_type TEXT NOT NULL,
+    target TEXT NOT NULL,
+    expected_reclaim_gib REAL NOT NULL,
+    reason TEXT NOT NULL,
+    executed INTEGER NOT NULL DEFAULT 0,
+    execution_ok INTEGER,
+    execution_message TEXT
+);
+
+CREATE TABLE IF NOT EXISTS cloud_tier_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    ssid TEXT NOT NULL,
+    cloneid TEXT NOT NULL,
+    client TEXT NOT NULL,
+    saveset_name TEXT NOT NULL,
+    source_dd TEXT NOT NULL,
+    cloud_target TEXT NOT NULL,
+    age_days INTEGER NOT NULL,
+    estimated_active_relief_gib REAL NOT NULL,
+    projected_cloud_add_gib REAL NOT NULL,
+    active_pct_before REAL NOT NULL,
+    active_pct_after REAL NOT NULL,
+    cloud_pct_before REAL NOT NULL,
+    cloud_pct_after REAL NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    executed INTEGER NOT NULL DEFAULT 0,
+    execution_ok INTEGER,
+    execution_message TEXT
 );
 """
 
@@ -611,6 +673,125 @@ class StateStore:
                     ),
                 )
                 for a in anomalies
+            ],
+        )
+        self.conn.commit()
+
+    # ---- Stale Cleanup, Maintenance & Cloud Tier Audit ----
+
+    def record_cleanup_decisions(
+        self,
+        run_id: str,
+        mode: str,
+        decided_at: datetime,
+        decisions: list[CleanupDecision],
+    ) -> None:
+        self.conn.executemany(
+            """
+            INSERT INTO cleanup_decisions
+                (run_id, mode, decided_at, ssid, cloneid, client, saveset_name, target_dd,
+                 state, age_hours, estimated_reclaim_gib, decision, reason,
+                 executed, execution_ok, execution_message)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    run_id,
+                    mode,
+                    _iso(decided_at),
+                    d.ssid,
+                    d.cloneid,
+                    d.client,
+                    d.saveset_name,
+                    d.target_dd,
+                    d.state,
+                    d.age_hours,
+                    d.estimated_reclaim_gib,
+                    d.decision,
+                    d.reason,
+                    1 if d.executed else 0,
+                    None if d.execution_ok is None else (1 if d.execution_ok else 0),
+                    d.execution_message,
+                )
+                for d in decisions
+            ],
+        )
+        self.conn.commit()
+
+    def record_maintenance_actions(
+        self,
+        run_id: str,
+        mode: str,
+        decided_at: datetime,
+        actions: list[MaintenanceAction],
+    ) -> None:
+        self.conn.executemany(
+            """
+            INSERT INTO maintenance_actions
+                (run_id, mode, decided_at, action_type, target, expected_reclaim_gib,
+                 reason, executed, execution_ok, execution_message)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    run_id,
+                    mode,
+                    _iso(decided_at),
+                    a.action_type,
+                    a.target,
+                    a.expected_reclaim_gib,
+                    a.reason,
+                    1 if a.executed else 0,
+                    None if a.execution_ok is None else (1 if a.execution_ok else 0),
+                    a.execution_message,
+                )
+                for a in actions
+            ],
+        )
+        self.conn.commit()
+
+    def record_cloud_tier_decisions(
+        self,
+        run_id: str,
+        mode: str,
+        decided_at: datetime,
+        decisions: list[CloudTierDecision],
+    ) -> None:
+        self.conn.executemany(
+            """
+            INSERT INTO cloud_tier_decisions
+                (run_id, mode, decided_at, ssid, cloneid, client, saveset_name,
+                 source_dd, cloud_target, age_days, estimated_active_relief_gib,
+                 projected_cloud_add_gib, active_pct_before, active_pct_after,
+                 cloud_pct_before, cloud_pct_after, decision, reason,
+                 executed, execution_ok, execution_message)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    run_id,
+                    mode,
+                    _iso(decided_at),
+                    d.ssid,
+                    d.cloneid,
+                    d.client,
+                    d.saveset_name,
+                    d.source_dd,
+                    d.cloud_target,
+                    d.age_days,
+                    d.estimated_active_relief_gib,
+                    d.projected_cloud_add_gib,
+                    d.active_pct_before,
+                    d.active_pct_after,
+                    d.cloud_pct_before,
+                    d.cloud_pct_after,
+                    d.decision,
+                    d.reason,
+                    1 if d.executed else 0,
+                    None if d.execution_ok is None else (1 if d.execution_ok else 0),
+                    d.execution_message,
+                )
+                for d in decisions
             ],
         )
         self.conn.commit()

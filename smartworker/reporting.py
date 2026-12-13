@@ -9,28 +9,35 @@ def render_text_report(report: RunReport) -> str:
     """Render a transparent, formula-backed text report for CLI output."""
     lines: list[str] = []
     banner = "DRY-RUN SIMULATION (NO CHANGES APPLIED)" if report.mode == "dry_run" else "LIVE APPLY EXECUTION"
-    lines.append("=" * 88)
+    lines.append("=" * 96)
     lines.append(f" SmartWorker Run Report | {banner}")
     lines.append(f" Run ID: {report.run_id} | Started: {report.started_at.isoformat()}")
-    lines.append("=" * 88)
+    lines.append("=" * 96)
 
     if report.aborted_reason:
         lines.append(f"\n[ABORTED] {report.aborted_reason}")
         return "\n".join(lines)
 
-    # 1. Data Domain Capacity: Before vs. Projected After
+    # 1. Data Domain Capacity: Before vs. Projected After (All 3 Relief Tiers)
     lines.append("\n[1] DATA DOMAIN CAPACITY & DETERMINISTIC PROJECTION (Before -> After Play)")
     lines.append(
-        f"  {'DD':<8} {'Backend':<7} {'Total GiB':>10} {'Used GiB':>10} {'Used%':>6} "
-        f"{'Cleanable':>10} {'Pending':>9} {'Eff%':>6} {'ImmAfter%':>10} {'AfterClean%':>12}"
+        f"  {'DD':<6} {'Mode':<5} {'Total':>8} {'Used':>8} {'Used%':>6} "
+        f"{'Clean':>7} {'Pend':>7} {'Purge':>7} {'Cloud':>7} {'Eff%':>6} {'Imm%':>6} {'Final%':>7} {'CloudTier':>14}"
     )
-    lines.append("  " + "-" * 96)
+    lines.append("  " + "-" * 102)
     backend_map = {d.name: d.source_backend for d in report.dd_statuses}
     for p in report.dd_projections:
+        cloud_str = (
+            f"{p.cloud_used_pct_before:.1f}%->{p.cloud_used_pct_after:.1f}%"
+            if (p.cloud_used_pct_before is not None and p.cloud_used_pct_after is not None)
+            else "n/a"
+        )
         lines.append(
-            f"  {p.name:<8} {backend_map.get(p.name, '?'):<7} {p.total_gib:>10.1f} {p.current_used_gib:>10.1f} "
-            f"{p.current_used_pct:>5.1f}% {p.cleanable_gib:>10.1f} {p.existing_pending_reclaim_gib:>9.1f} "
-            f"{p.effective_used_pct:>5.1f}% {p.projected_immediate_pct:>9.1f}% {p.projected_after_reclaim_pct:>11.1f}%"
+            f"  {p.name:<6} {backend_map.get(p.name, '?'):<5} {p.total_gib:>8.0f} {p.current_used_gib:>8.0f} "
+            f"{p.current_used_pct:>5.1f}% {p.cleanable_gib:>7.0f} {p.existing_pending_reclaim_gib:>7.0f} "
+            f"{p.cleanup_reclaim_gib:>7.0f} {p.cloud_offload_relief_gib:>7.0f} "
+            f"{p.effective_used_pct:>5.1f}% {p.projected_immediate_pct:>5.1f}% "
+            f"{p.projected_after_reclaim_pct:>6.1f}% {cloud_str:>14}"
         )
     for note in report.notes:
         lines.append(f"  Note: {note}")
@@ -80,10 +87,63 @@ def render_text_report(report: RunReport) -> str:
                         f"{c.previous_gib:.1f} -> {c.current_gib:.1f} GiB (+{c.delta_gib:.1f} GiB)"
                     )
 
-    # 5. Steering Candidate Evaluations (Every Selected & Skipped Calculation)
-    lines.append("\n[5] DATA DOMAIN STEERING CANDIDATE CALCULATIONS")
+    # 5. Tier 1: Stale / Expired / Aborted Cleanup & DD Cleaning
+    lines.append("\n[5] TIER 1 RELIEF: STALE / EXPIRED / ABORTED CLEANUP & DD CLEANING")
+    if not report.cleanup_decisions and not report.maintenance_actions:
+        lines.append("  No stale/expired savesets or cleaning triggers needed.")
+    else:
+        for c in report.cleanup_decisions:
+            tag = ""
+            if c.decision == "PURGE":
+                tag = " [WOULD PURGE]" if report.mode == "dry_run" else f" [PURGED ok={c.execution_ok}: {c.execution_message}]"
+            lines.append(
+                f"  - [{c.decision}] {c.ssid}/{c.cloneid} | {c.client}:{c.saveset_name} "
+                f"(state={c.state}, age={c.age_hours:.1f}h, ~{c.estimated_reclaim_gib:.1f} GiB){tag}"
+            )
+            lines.append(f"      Reason: {c.reason}")
+        for m in report.maintenance_actions:
+            if m.action_type == "DD_DATA_MOVEMENT":
+                continue
+            tag = " [WOULD RUN]" if report.mode == "dry_run" else f" [RAN ok={m.execution_ok}: {m.execution_message}]"
+            lines.append(
+                f"  - [{m.action_type}] target={m.target} (expected_reclaim=~{m.expected_reclaim_gib:.1f} GiB){tag}"
+            )
+            lines.append(f"      Reason: {m.reason}")
+
+    # 6. Tier 2: Cloud Tier Offload (Oldest Objects First)
+    lines.append("\n[6] TIER 2 RELIEF: CLOUD TIER OFFLOAD (Oldest Objects First)")
+    dm_actions = [m for m in report.maintenance_actions if m.action_type == "DD_DATA_MOVEMENT"]
+    if not report.cloud_tier_decisions and not dm_actions:
+        lines.append("  No Active Tier -> Cloud Tier offload required.")
+    else:
+        for ct in report.cloud_tier_decisions:
+            tag = ""
+            if ct.decision == "MOVE_TO_CLOUD":
+                tag = (
+                    f" [WOULD MOVE -> {ct.cloud_target}]"
+                    if report.mode == "dry_run"
+                    else f" [MOVED ok={ct.execution_ok}: {ct.execution_message}]"
+                )
+            lines.append(
+                f"  - [{ct.decision}] {ct.ssid}/{ct.cloneid} | {ct.client}:{ct.saveset_name} "
+                f"(age={ct.age_days}d, ~{ct.estimated_active_relief_gib:.1f} GiB){tag}"
+            )
+            lines.append(
+                f"      Impact: {ct.source_dd} Active {ct.active_pct_before:.1f}% -> {ct.active_pct_after:.1f}% | "
+                f"Cloud {ct.cloud_pct_before:.1f}% -> {ct.cloud_pct_after:.1f}%"
+            )
+            lines.append(f"      Reason: {ct.reason}")
+        for m in dm_actions:
+            tag = " [WOULD RUN]" if report.mode == "dry_run" else f" [RAN ok={m.execution_ok}: {m.execution_message}]"
+            lines.append(
+                f"  - [{m.action_type}] target={m.target} (offload=~{m.expected_reclaim_gib:.1f} GiB){tag}"
+            )
+            lines.append(f"      Reason: {m.reason}")
+
+    # 7. Tier 3: Cross-DD Workflow Steering
+    lines.append("\n[7] TIER 3 RELIEF: DATA DOMAIN STEERING CANDIDATE CALCULATIONS")
     if not report.steering_evaluations:
-        lines.append("  No steering candidates evaluated.")
+        lines.append("  No cross-DD workflow steering required (Active Tier within threshold after Tier 1 & Tier 2).")
     else:
         for ev in report.steering_evaluations:
             action_tag = ""
@@ -107,5 +167,5 @@ def render_text_report(report: RunReport) -> str:
             )
             lines.append(f"      Reason: {ev.reason}")
 
-    lines.append("\n" + "=" * 88)
+    lines.append("\n" + "=" * 96)
     return "\n".join(lines)

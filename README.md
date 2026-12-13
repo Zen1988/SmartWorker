@@ -27,12 +27,10 @@ Zero external Python runtime dependencies (pure Python 3.11+ stdlib + SQLite) so
    * Performs targeted drill-down **only on flagged savesets**:
      * **VMware (vProxy):** pinpoints exact VM, grown VMDK, or CBT reset.
      * **Filesystem:** diffs NetWorker Client File Index (`nsrinfo -V` / REST CFI) between previous and latest full to report exact new/grown files.
-5. **Deterministic Capacity-Aware Data Domain Steering (`--dry-run` by default)**
-   * Triggers when Source DD effective usage `>= 85%` (after subtracting DD `cleanable_gib` and active `pending_reclaims`) and a healthy Target DD is `<= 70%`.
-   * Simulates every candidate workflow tree using a conservative cold-start dedup formula (`max(source_post_comp, first_full/local_comp + incr_retention/global_dedup) * safety_margin`).
-   * Skips "elephant" jobs that would push Target DD above its ceiling (`80%`) and evaluates smaller jobs instead.
-   * Automatically skips workflows with **Clone/CCR target conflicts**, **unresolved abnormal bloat spikes**, **cooldown**, or **running state**.
-   * Records every `SELECTED` and `SKIP_*` decision and exact before/after math in SQLite and prints a full **Before -> Projected After** table.
+5. **3-Tier Deterministic Capacity Relief Ladder (`--dry-run` by default)**
+   * **Tier 1 — Stale / Expired / Aborted Cleanup & DD Cleaning:** Scans NetWorker for expired/recyclable, aborted, incomplete, and suspect savesets (`mminfo`), enforces a safety grace period (48h) and unexpired-retention guard, purges stale garbage (`nsrmm -y -d -S`), runs `nsrim -X`, and triggers Data Domain `filesys clean start` when cleanable space crosses threshold.
+   * **Tier 2 — Oldest-First Cloud Tier Offload:** If Active Tier effective usage is still high (`>= 82%`), selects the **oldest eligible Active Tier objects** (`age >= 14 days` so recent restores remain fast on Active Tier) without exceeding the Cloud Tier ceiling (`85%`), triggering DD native `data-movement start` or NetWorker `nsrstage` to a Cloud Tier pool.
+   * **Tier 3 — Cross-DD Workflow Steering:** Only if Active Tier effective usage is *still* `>= 85%` after Tier 1 + Tier 2 relief (and a healthy Target DD is `<= 70%`), simulates cold-start dedup impact per workflow tree, skips "elephant" jobs exceeding Target DD ceiling (`80%`), skips Clone/CCR conflicts and unresolved growth-spike bloat, and records every `SELECTED` / `SKIP_*` calculation in SQLite.
 
 ---
 

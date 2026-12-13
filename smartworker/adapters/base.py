@@ -7,10 +7,12 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 
 from smartworker.models import (
+    CloudTierCandidate,
     DataDomainStatus,
     FailedJob,
     FileIndexEntry,
     SavesetRecord,
+    StaleSaveset,
     WorkflowTree,
 )
 
@@ -58,15 +60,45 @@ class NetWorkerAdapter(ABC):
     ) -> tuple[bool, str]:
         """Update the workflow backup action's destination pool to point to `target_dd`."""
 
+    def list_stale_savesets(self) -> list[StaleSaveset]:
+        """Return expired, recyclable, aborted, incomplete, or suspect savesets."""
+        return []
+
+    def purge_saveset(self, saveset: StaleSaveset) -> tuple[bool, str]:
+        """Delete a stale/expired/aborted saveset (`nsrmm -y -d -S ssid/cloneid` or REST)."""
+        raise AdapterError(f"{self.backend_name} adapter does not implement purge_saveset")
+
+    def run_nsrim_expire(self) -> tuple[bool, str]:
+        """Run NetWorker media DB expiration & DD Boost space reconciliation (`nsrim -X`)."""
+        raise AdapterError(f"{self.backend_name} adapter does not implement run_nsrim_expire")
+
+    def list_cloud_tier_candidates(self) -> list[CloudTierCandidate]:
+        """Return valid Active Tier savesets eligible for oldest-first Cloud Tier offload."""
+        return []
+
+    def stage_saveset_to_cloud(
+        self, candidate: CloudTierCandidate, target_cloud_pool: str
+    ) -> tuple[bool, str]:
+        """Move an active-tier saveset to a Cloud Tier pool (`nsrstage -m`)."""
+        raise AdapterError(f"{self.backend_name} adapter does not implement stage_saveset_to_cloud")
+
 
 class DataDomainAdapter(ABC):
-    """Interface to query telemetry from a single Data Domain appliance."""
+    """Interface to query telemetry and trigger maintenance on a single Data Domain appliance."""
 
     backend_name: str = "base"
 
     @abstractmethod
     def get_status(self) -> DataDomainStatus:
-        """Return live capacity, cleanable bytes, clean status, and MTree usage."""
+        """Return live Active + Cloud Tier capacity, cleanable bytes, clean status, and MTree usage."""
+
+    def start_filesys_clean(self) -> tuple[bool, str]:
+        """Trigger Data Domain Active Tier garbage collection (`filesys clean start`)."""
+        raise AdapterError(f"{self.backend_name} adapter does not implement start_filesys_clean")
+
+    def start_data_movement(self, mtrees: list[str] | None = None) -> tuple[bool, str]:
+        """Trigger Data Domain Cloud Tier movement (`data-movement start`)."""
+        raise AdapterError(f"{self.backend_name} adapter does not implement start_data_movement")
 
 
 class FallbackNetWorkerAdapter(NetWorkerAdapter):
@@ -116,6 +148,23 @@ class FallbackNetWorkerAdapter(NetWorkerAdapter):
     ) -> tuple[bool, str]:
         return self._call("steer_workflow", tree, target_pool, target_dd)
 
+    def list_stale_savesets(self) -> list[StaleSaveset]:
+        return self._call("list_stale_savesets")
+
+    def purge_saveset(self, saveset: StaleSaveset) -> tuple[bool, str]:
+        return self._call("purge_saveset", saveset)
+
+    def run_nsrim_expire(self) -> tuple[bool, str]:
+        return self._call("run_nsrim_expire")
+
+    def list_cloud_tier_candidates(self) -> list[CloudTierCandidate]:
+        return self._call("list_cloud_tier_candidates")
+
+    def stage_saveset_to_cloud(
+        self, candidate: CloudTierCandidate, target_cloud_pool: str
+    ) -> tuple[bool, str]:
+        return self._call("stage_saveset_to_cloud", candidate, target_cloud_pool)
+
 
 class FallbackDataDomainAdapter(DataDomainAdapter):
     """Tries DD REST API first, automatically falling back to DD SSH CLI if REST is unavailable."""
@@ -126,14 +175,24 @@ class FallbackDataDomainAdapter(DataDomainAdapter):
         self.primary = primary
         self.secondary = secondary
 
-    def get_status(self) -> DataDomainStatus:
+    def _call(self, method: str, *args, **kwargs):
         try:
-            return self.primary.get_status()
+            return getattr(self.primary, method)(*args, **kwargs)
         except Exception as exc:
             log.warning(
-                "Data Domain %s failed (%s); falling back to %s",
+                "Data Domain %s.%s failed (%s); falling back to %s",
                 self.primary.backend_name,
+                method,
                 exc,
                 self.secondary.backend_name,
             )
-            return self.secondary.get_status()
+            return getattr(self.secondary, method)(*args, **kwargs)
+
+    def get_status(self) -> DataDomainStatus:
+        return self._call("get_status")
+
+    def start_filesys_clean(self) -> tuple[bool, str]:
+        return self._call("start_filesys_clean")
+
+    def start_data_movement(self, mtrees: list[str] | None = None) -> tuple[bool, str]:
+        return self._call("start_data_movement", mtrees)

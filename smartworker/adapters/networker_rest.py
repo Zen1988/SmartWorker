@@ -14,9 +14,11 @@ from typing import Any
 from smartworker.adapters.base import AdapterError, NetWorkerAdapter
 from smartworker.config import NetWorkerConfig
 from smartworker.models import (
+    CloudTierCandidate,
     FailedJob,
     FileIndexEntry,
     SavesetRecord,
+    StaleSaveset,
     WorkflowTree,
 )
 
@@ -276,3 +278,79 @@ class NetWorkerRestAdapter(NetWorkerAdapter):
             return False, f"Action '{tree.action_name}' not found in workflow '{tree.workflow_name}'"
         self._request("PUT", f"/protectionpolicies/{p}/workflows/{w}", body=wf)
         return True, f"Updated {tree.tree_id} destinationPool -> {target_pool} ({target_dd})"
+
+    def list_stale_savesets(self) -> list[StaleSaveset]:
+        pool_to_dd = self._build_pool_to_dd_map()
+        payload = self._request("GET", "/backups")
+        stale: list[StaleSaveset] = []
+        for item in payload.get("backups", []):
+            flags = str(item.get("saveSetFlags", "")).lower()
+            status_str = str(item.get("status", "")).lower()
+            state: str | None = None
+            if "aborted" in status_str or "a" in flags:
+                state = "aborted"
+            elif "incomplete" in status_str or "i" in flags:
+                state = "incomplete"
+            elif "suspect" in status_str:
+                state = "suspect"
+            elif "recyclable" in status_str or "e" in flags:
+                state = "recyclable"
+            elif "expired" in status_str:
+                state = "expired"
+            if state is None:
+                continue
+            size_obj = item.get("size", {})
+            size_bytes = float(size_obj.get("value", 0.0) if isinstance(size_obj, dict) else (size_obj or 0.0))
+            logical_gib = size_bytes / BYTES_PER_GIB
+            pool_name = str(item.get("poolName", ""))
+            stale.append(
+                StaleSaveset(
+                    ssid=str(item.get("id", item.get("shortId", ""))),
+                    cloneid=str(item.get("cloneId", "")),
+                    client=str(item.get("clientHostname", "")),
+                    saveset_name=str(item.get("name", "")),
+                    target_dd=pool_to_dd.get(pool_name, ""),
+                    volume=str(item.get("volumeName", "")),
+                    pool_name=pool_name,
+                    created_at=_parse_nw_time(item.get("creationTime")),
+                    retention_expires_at=_parse_nw_time(item.get("retentionTime")) if item.get("retentionTime") else None,
+                    state=state,
+                    logical_gib=logical_gib,
+                    estimated_post_comp_gib=logical_gib / 3.0,
+                )
+            )
+        return stale
+
+    def purge_saveset(self, saveset: StaleSaveset) -> tuple[bool, str]:
+        self._request("DELETE", f"/backups/{urllib.parse.quote(saveset.ssid)}")
+        return True, f"REST DELETE /backups/{saveset.ssid} purged ({saveset.state})"
+
+    def list_cloud_tier_candidates(self) -> list[CloudTierCandidate]:
+        pool_to_dd = self._build_pool_to_dd_map()
+        payload = self._request("GET", "/backups")
+        candidates: list[CloudTierCandidate] = []
+        for item in payload.get("backups", []):
+            status_str = str(item.get("status", "")).lower()
+            if any(bad in status_str for bad in ("aborted", "incomplete", "suspect", "recyclable", "expired")):
+                continue
+            size_obj = item.get("size", {})
+            size_bytes = float(size_obj.get("value", 0.0) if isinstance(size_obj, dict) else (size_obj or 0.0))
+            logical_gib = size_bytes / BYTES_PER_GIB
+            pool_name = str(item.get("poolName", ""))
+            candidates.append(
+                CloudTierCandidate(
+                    ssid=str(item.get("id", item.get("shortId", ""))),
+                    cloneid=str(item.get("cloneId", "")),
+                    client=str(item.get("clientHostname", "")),
+                    saveset_name=str(item.get("name", "")),
+                    target_dd=pool_to_dd.get(pool_name, ""),
+                    pool_name=pool_name,
+                    mtree_name="",
+                    created_at=_parse_nw_time(item.get("creationTime")),
+                    retention_expires_at=_parse_nw_time(item.get("retentionTime")) if item.get("retentionTime") else None,
+                    logical_gib=logical_gib,
+                    estimated_post_comp_gib=logical_gib / 3.0,
+                )
+            )
+        candidates.sort(key=lambda c: c.created_at)
+        return candidates

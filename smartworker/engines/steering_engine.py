@@ -55,10 +55,16 @@ def evaluate_and_steer(
     cfg: SteeringConfig,
     now: datetime,
     apply: bool,
+    cleanup_reclaim_by_dd: dict[str, float] | None = None,
+    cloud_relief_by_dd: dict[str, float] | None = None,
+    cloud_add_by_dd: dict[str, float] | None = None,
 ) -> tuple[list[SteeringCandidateEvaluation], list[DataDomainProjection], list[str]]:
     """Run deterministic what-if steering calculations and optionally apply moves."""
     notes: list[str] = []
     evaluations: list[SteeringCandidateEvaluation] = []
+    cleanup_map = cleanup_reclaim_by_dd or {}
+    cloud_relief_map = cloud_relief_by_dd or {}
+    cloud_add_map = cloud_add_by_dd or {}
 
     # Track simulated DD usage across moves
     sim_used_gib: dict[str, float] = {d.name: d.used_gib for d in dd_statuses}
@@ -70,7 +76,8 @@ def evaluate_and_steer(
     def effective_used_gib(dd_name: str) -> float:
         d = dd_by_name[dd_name]
         pending = active_pending_reclaim_by_dd.get(dd_name, 0.0) + sim_outbound_reclaim_gib[dd_name]
-        return max(0.0, sim_used_gib[dd_name] - d.cleanable_gib - pending)
+        tier12_relief = cleanup_map.get(dd_name, 0.0) + cloud_relief_map.get(dd_name, 0.0)
+        return max(0.0, sim_used_gib[dd_name] - d.cleanable_gib - pending - tier12_relief)
 
     def effective_pct(dd_name: str) -> float:
         d = dd_by_name[dd_name]
@@ -295,6 +302,10 @@ def evaluate_and_steer(
     projections: list[DataDomainProjection] = []
     for d in dd_statuses:
         existing_pending = active_pending_reclaim_by_dd.get(d.name, 0.0)
+        cleanup_reclaim = cleanup_map.get(d.name, 0.0)
+        cloud_relief = cloud_relief_map.get(d.name, 0.0)
+        cloud_add = cloud_add_map.get(d.name, 0.0)
+
         eff_before_gib = max(0.0, d.used_gib - d.cleanable_gib - existing_pending)
         eff_before_pct = (eff_before_gib / d.total_gib * 100.0) if d.total_gib > 0 else 0.0
 
@@ -305,9 +316,19 @@ def evaluate_and_steer(
         imm_used = d.used_gib + inbound
         imm_pct = (imm_used / d.total_gib * 100.0) if d.total_gib > 0 else 0.0
 
-        # After expiry + DD cleaning completes
-        after_reclaim_used = max(0.0, imm_used - d.cleanable_gib - existing_pending - outbound)
+        # After Tier 1 cleanup + Tier 2 Cloud Tier offload + Tier 3 expiry + DD cleaning completes
+        after_reclaim_used = max(
+            0.0,
+            imm_used - d.cleanable_gib - existing_pending - cleanup_reclaim - cloud_relief - outbound,
+        )
         after_reclaim_pct = (after_reclaim_used / d.total_gib * 100.0) if d.total_gib > 0 else 0.0
+
+        cloud_before = d.cloud_used_pct if d.cloud_tier_enabled else None
+        cloud_after = (
+            ((d.cloud_used_gib + cloud_add) / d.cloud_total_gib * 100.0)
+            if (d.cloud_tier_enabled and d.cloud_total_gib > 0)
+            else None
+        )
 
         projections.append(
             DataDomainProjection(
@@ -325,6 +346,10 @@ def evaluate_and_steer(
                 projected_immediate_pct=imm_pct,
                 projected_after_reclaim_used_gib=after_reclaim_used,
                 projected_after_reclaim_pct=after_reclaim_pct,
+                cleanup_reclaim_gib=cleanup_reclaim,
+                cloud_offload_relief_gib=cloud_relief,
+                cloud_used_pct_before=cloud_before,
+                cloud_used_pct_after=cloud_after,
             )
         )
 

@@ -16,13 +16,82 @@ from typing import Any
 from smartworker.adapters.base import AdapterError, NetWorkerAdapter
 from smartworker.config import NetWorkerConfig
 from smartworker.models import (
+    CloudTierCandidate,
     FailedJob,
     FileIndexEntry,
     SavesetRecord,
+    StaleSaveset,
     WorkflowTree,
 )
 
 BYTES_PER_GIB = 1024.0 ** 3
+
+
+def _parse_nw_datetime(ts_str: str, epoch_str: str = "") -> datetime:
+    if epoch_str.isdigit():
+        return datetime.fromtimestamp(int(epoch_str), tz=timezone.utc)
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%m/%d/%Y %I:%M:%S %p", "%m/%d/%y %H:%M:%S", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(ts_str.strip(), fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return datetime.now(timezone.utc)
+
+
+def parse_mminfo_stale_csv(
+    text: str,
+    pool_to_dd: dict[str, str] | None = None,
+    default_comp_ratio: float = 3.0,
+) -> list[StaleSaveset]:
+    """Parse pipe-delimited stale savesets from:
+    `mminfo -xc| -q 'ssrecycle;incomplete;suspect' -r 'ssid,cloneid,client,name,ssflags,clflags,savetime(22),ssretent(22),totalsize,volume,pool,nsavetime'`
+    """
+    pool_map = pool_to_dd or {}
+    results: list[StaleSaveset] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.lower().startswith("ssid|"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 11:
+            continue
+        ssid, cloneid, client, name, ssflags, clflags, savetime_str, retent_str, size_str, volume, pool = parts[:11]
+        nsavetime = parts[11] if len(parts) > 11 else ""
+        try:
+            size_bytes = float(size_str)
+        except ValueError:
+            continue
+
+        flags = f"{ssflags}{clflags}".lower()
+        if "a" in ssflags.lower():
+            state = "aborted"
+        elif "i" in ssflags.lower():
+            state = "incomplete"
+        elif "s" in clflags.lower():
+            state = "suspect"
+        elif "e" in flags:
+            state = "recyclable"
+        else:
+            state = "expired"
+
+        logical_gib = size_bytes / BYTES_PER_GIB
+        results.append(
+            StaleSaveset(
+                ssid=ssid,
+                cloneid=cloneid,
+                client=client,
+                saveset_name=name,
+                target_dd=pool_map.get(pool, ""),
+                volume=volume,
+                pool_name=pool,
+                created_at=_parse_nw_datetime(savetime_str, nsavetime),
+                retention_expires_at=_parse_nw_datetime(retent_str) if retent_str and retent_str.lower() != "forever" else None,
+                state=state,
+                logical_gib=logical_gib,
+                estimated_post_comp_gib=logical_gib / max(default_comp_ratio, 1.0),
+            )
+        )
+    return results
 
 
 def parse_nsradmin_blocks(text: str) -> list[dict[str, str]]:
@@ -289,3 +358,90 @@ class NetWorkerCliAdapter(NetWorkerAdapter):
         )
         self._run_cmd([self._bin("nsradmin"), "-i", "-"], stdin_text=script)
         return True, f"CLI nsradmin updated {tree.tree_id} destination pool -> {target_pool} ({target_dd})"
+
+    def _pool_to_dd_map(self) -> dict[str, str]:
+        dev_out = self._run_cmd(
+            [self._bin("nsradmin"), "-i", "-"],
+            stdin_text=". type: NSR device\nshow name; device access information; pool\nprint\n",
+        )
+        pool_to_dd: dict[str, str] = {}
+        for blk in parse_nsradmin_blocks(dev_out):
+            access = blk.get("device access information", "")
+            pool = blk.get("pool", "")
+            if access and pool and ":" in access:
+                pool_to_dd[pool] = access.split(":", 1)[0].strip().split(".", 1)[0]
+        return pool_to_dd
+
+    def list_stale_savesets(self) -> list[StaleSaveset]:
+        pool_to_dd = self._pool_to_dd_map()
+        out = self._run_cmd(
+            [
+                self._bin("mminfo"),
+                "-xc|",
+                "-q",
+                "ssrecycle;incomplete;suspect",
+                "-r",
+                "ssid,cloneid,client,name,ssflags,clflags,savetime(22),ssretent(22),totalsize,volume,pool,nsavetime",
+            ]
+        )
+        return parse_mminfo_stale_csv(out, pool_to_dd=pool_to_dd)
+
+    def purge_saveset(self, saveset: StaleSaveset) -> tuple[bool, str]:
+        target = f"{saveset.ssid}/{saveset.cloneid}" if saveset.cloneid else saveset.ssid
+        self._run_cmd([self._bin("nsrmm"), "-y", "-d", "-S", target])
+        return True, f"CLI nsrmm -y -d -S {target} purged ({saveset.state})"
+
+    def run_nsrim_expire(self) -> tuple[bool, str]:
+        self._run_cmd([self._bin("nsrim"), "-X"])
+        return True, "CLI nsrim -X completed (media DB expiration & DD Boost space check)"
+
+    def list_cloud_tier_candidates(self) -> list[CloudTierCandidate]:
+        pool_to_dd = self._pool_to_dd_map()
+        out = self._run_cmd(
+            [
+                self._bin("mminfo"),
+                "-xc|",
+                "-q",
+                "!ssrecycle,!incomplete,!suspect",
+                "-r",
+                "ssid,cloneid,client,name,savetime(22),ssretent(22),totalsize,pool,nsavetime",
+            ]
+        )
+        candidates: list[CloudTierCandidate] = []
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or line.lower().startswith("ssid|"):
+                continue
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) < 8:
+                continue
+            ssid, cloneid, client, name, savetime_str, retent_str, size_str, pool = parts[:8]
+            nsavetime = parts[8] if len(parts) > 8 else ""
+            try:
+                logical_gib = float(size_str) / BYTES_PER_GIB
+            except ValueError:
+                continue
+            candidates.append(
+                CloudTierCandidate(
+                    ssid=ssid,
+                    cloneid=cloneid,
+                    client=client,
+                    saveset_name=name,
+                    target_dd=pool_to_dd.get(pool, ""),
+                    pool_name=pool,
+                    mtree_name="",
+                    created_at=_parse_nw_datetime(savetime_str, nsavetime),
+                    retention_expires_at=_parse_nw_datetime(retent_str) if retent_str and retent_str.lower() != "forever" else None,
+                    logical_gib=logical_gib,
+                    estimated_post_comp_gib=logical_gib / 3.0,
+                )
+            )
+        candidates.sort(key=lambda c: c.created_at)
+        return candidates
+
+    def stage_saveset_to_cloud(
+        self, candidate: CloudTierCandidate, target_cloud_pool: str
+    ) -> tuple[bool, str]:
+        target = f"{candidate.ssid}/{candidate.cloneid}" if candidate.cloneid else candidate.ssid
+        self._run_cmd([self._bin("nsrstage"), "-b", target_cloud_pool, "-m", "-S", target])
+        return True, f"CLI nsrstage -b {target_cloud_pool} -m -S {target} moved to Cloud Tier"

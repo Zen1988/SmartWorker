@@ -20,6 +20,11 @@ class DataDomainStatus:
     clean_running: bool = False
     mtree_usage_gib: dict[str, float] = field(default_factory=dict)
     source_backend: str = "unknown"  # rest | ssh | mock
+    cloud_tier_enabled: bool = False
+    cloud_total_gib: float = 0.0
+    cloud_used_gib: float = 0.0
+    cloud_unit_name: str | None = None
+    data_movement_running: bool = False
 
     @property
     def avail_gib(self) -> float:
@@ -30,6 +35,12 @@ class DataDomainStatus:
         if self.total_gib <= 0:
             return 0.0
         return (self.used_gib / self.total_gib) * 100.0
+
+    @property
+    def cloud_used_pct(self) -> float:
+        if not self.cloud_tier_enabled or self.cloud_total_gib <= 0:
+            return 0.0
+        return (self.cloud_used_gib / self.cloud_total_gib) * 100.0
 
 
 @dataclass(slots=True)
@@ -209,6 +220,98 @@ class SteeringCandidateEvaluation:
 
 
 @dataclass(slots=True)
+class StaleSaveset:
+    """An expired, recyclable, aborted, incomplete, or suspect saveset on Active Tier."""
+
+    ssid: str
+    cloneid: str
+    client: str
+    saveset_name: str
+    target_dd: str
+    volume: str
+    pool_name: str
+    created_at: datetime
+    state: str  # expired | recyclable | aborted | incomplete | suspect
+    logical_gib: float
+    estimated_post_comp_gib: float
+    retention_expires_at: datetime | None = None
+
+
+@dataclass(slots=True)
+class CleanupDecision:
+    """Deterministic decision for a single stale/expired/aborted saveset."""
+
+    ssid: str
+    cloneid: str
+    client: str
+    saveset_name: str
+    target_dd: str
+    state: str
+    age_hours: float
+    estimated_reclaim_gib: float
+    decision: str  # PURGE | SKIP_GRACE_PERIOD | SKIP_UNEXPIRED | SKIP_DISABLED_TYPE
+    reason: str
+    executed: bool = False
+    execution_ok: bool | None = None
+    execution_message: str = ""
+
+
+@dataclass(slots=True)
+class MaintenanceAction:
+    """System-level cleanup/reclamation trigger (nsrim -X, DD filesys clean, DD data-movement)."""
+
+    action_type: str  # NSRIM_EXPIRE | DD_FILESYS_CLEAN | DD_DATA_MOVEMENT
+    target: str
+    expected_reclaim_gib: float
+    reason: str
+    executed: bool = False
+    execution_ok: bool | None = None
+    execution_message: str = ""
+
+
+@dataclass(slots=True)
+class CloudTierCandidate:
+    """An active-tier saveset eligible to be moved (oldest first) to Cloud Tier."""
+
+    ssid: str
+    cloneid: str
+    client: str
+    saveset_name: str
+    target_dd: str
+    pool_name: str
+    mtree_name: str
+    created_at: datetime
+    logical_gib: float
+    estimated_post_comp_gib: float
+    retention_expires_at: datetime | None = None
+    already_on_cloud_tier: bool = False
+
+
+@dataclass(slots=True)
+class CloudTierDecision:
+    """Deterministic calculation for moving an oldest object from Active Tier -> Cloud Tier."""
+
+    ssid: str
+    cloneid: str
+    client: str
+    saveset_name: str
+    source_dd: str
+    cloud_target: str
+    age_days: int
+    estimated_active_relief_gib: float
+    projected_cloud_add_gib: float
+    active_pct_before: float
+    active_pct_after: float
+    cloud_pct_before: float
+    cloud_pct_after: float
+    decision: str  # MOVE_TO_CLOUD | SKIP_TOO_RECENT | SKIP_CLOUD_CEILING | SKIP_NO_CLOUD_TIER | SKIP_ALREADY_CLOUD | SKIP_GOAL_MET
+    reason: str
+    executed: bool = False
+    execution_ok: bool | None = None
+    execution_message: str = ""
+
+
+@dataclass(slots=True)
 class DataDomainProjection:
     """Before vs. Projected After summary for one Data Domain."""
 
@@ -226,6 +329,10 @@ class DataDomainProjection:
     projected_immediate_pct: float
     projected_after_reclaim_used_gib: float
     projected_after_reclaim_pct: float
+    cleanup_reclaim_gib: float = 0.0
+    cloud_offload_relief_gib: float = 0.0
+    cloud_used_pct_before: float | None = None
+    cloud_used_pct_after: float | None = None
 
 
 @dataclass(slots=True)
@@ -246,6 +353,9 @@ class RunReport:
     steering_evaluations: list[SteeringCandidateEvaluation]
     dd_projections: list[DataDomainProjection]
     notes: list[str] = field(default_factory=list)
+    cleanup_decisions: list[CleanupDecision] = field(default_factory=list)
+    maintenance_actions: list[MaintenanceAction] = field(default_factory=list)
+    cloud_tier_decisions: list[CloudTierDecision] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize run report to JSON-compatible dictionary."""

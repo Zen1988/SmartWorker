@@ -11,10 +11,12 @@ from datetime import datetime, timedelta, timezone
 
 from smartworker.adapters.base import DataDomainAdapter, NetWorkerAdapter
 from smartworker.models import (
+    CloudTierCandidate,
     DataDomainStatus,
     FailedJob,
     FileIndexEntry,
     SavesetRecord,
+    StaleSaveset,
     WorkflowTree,
 )
 
@@ -28,7 +30,7 @@ class MockEnvironment:
         self.now = now or datetime.now(timezone.utc)
         self.active_jobs = 0
 
-        # DD01 is at 88.5% (with 1,500 GiB cleanable -> 87.0% effective >= 85% trigger!)
+        # DD01 is at 88.5% (1,500 GiB cleanable -> 87.0% effective) with Cloud Tier attached
         # DD02 is at 68.0% (<= 70% eligible target, ceiling 80%!)
         self.data_domains: dict[str, DataDomainStatus] = {
             "dd01": DataDomainStatus(
@@ -37,7 +39,7 @@ class MockEnvironment:
                 used_gib=88_500.0,
                 cleanable_gib=1_500.0,
                 status="healthy",
-                last_clean_at=self.now - timedelta(days=3),
+                last_clean_at=self.now - timedelta(days=4),
                 clean_running=False,
                 mtree_usage_gib={
                     "/data/col1/nw_dd01_erp": 26_000.0,
@@ -45,6 +47,11 @@ class MockEnvironment:
                     "/data/col1/nw_dd01_vm": 14_000.0,
                 },
                 source_backend="mock",
+                cloud_tier_enabled=True,
+                cloud_total_gib=200_000.0,
+                cloud_used_gib=80_000.0,
+                cloud_unit_name="dd01-cloud-s3",
+                data_movement_running=False,
             ),
             "dd02": DataDomainStatus(
                 name="dd02",
@@ -56,6 +63,11 @@ class MockEnvironment:
                 clean_running=False,
                 mtree_usage_gib={"/data/col1/nw_dd02_archive": 68_000.0},
                 source_backend="mock",
+                cloud_tier_enabled=True,
+                cloud_total_gib=200_000.0,
+                cloud_used_gib=50_000.0,
+                cloud_unit_name="dd02-cloud-s3",
+                data_movement_running=False,
             ),
         }
 
@@ -262,6 +274,95 @@ class MockEnvironment:
             ],
         }
 
+        # Tier 1 Cleanup candidates: expired, old aborted (>48h), and recent aborted (<48h grace period)
+        self.stale_savesets: list[StaleSaveset] = [
+            StaleSaveset(
+                ssid="ss-stale-exp-1",
+                cloneid="1001",
+                client="legacy-app.corp.local",
+                saveset_name="/opt/archive",
+                target_dd="dd01",
+                volume="DD01_Backup_Pool.001",
+                pool_name="DD01_Backup_Pool",
+                created_at=self.now - timedelta(days=45),
+                retention_expires_at=self.now - timedelta(days=5),
+                state="expired",
+                logical_gib=1_350.0,
+                estimated_post_comp_gib=450.0,
+            ),
+            StaleSaveset(
+                ssid="ss-stale-abt-old",
+                cloneid="1002",
+                client="erp-db-01.corp.local",
+                saveset_name="RMAN:/oradata",
+                target_dd="dd01",
+                volume="DD01_Backup_Pool.001",
+                pool_name="DD01_Backup_Pool",
+                created_at=self.now - timedelta(hours=72),
+                retention_expires_at=None,
+                state="aborted",
+                logical_gib=900.0,
+                estimated_post_comp_gib=300.0,
+            ),
+            StaleSaveset(
+                ssid="ss-stale-abt-recent",
+                cloneid="1003",
+                client="web-02.corp.local",
+                saveset_name="/var/www",
+                target_dd="dd01",
+                volume="DD01_Backup_Pool.001",
+                pool_name="DD01_Backup_Pool",
+                created_at=self.now - timedelta(hours=6),
+                retention_expires_at=None,
+                state="incomplete",
+                logical_gib=600.0,
+                estimated_post_comp_gib=200.0,
+            ),
+        ]
+
+        # Tier 2 Cloud Tier offload candidates (oldest first; recent <14d must be skipped!)
+        self.cloud_candidates: list[CloudTierCandidate] = [
+            CloudTierCandidate(
+                ssid="ss-ct-old-45d",
+                cloneid="2001",
+                client="fin-ledger.corp.local",
+                saveset_name="/ledger/monthly",
+                target_dd="dd01",
+                pool_name="DD01_Backup_Pool",
+                mtree_name="/data/col1/nw_dd01_erp",
+                created_at=self.now - timedelta(days=45),
+                retention_expires_at=self.now + timedelta(days=320),
+                logical_gib=2_400.0,
+                estimated_post_comp_gib=800.0,
+            ),
+            CloudTierCandidate(
+                ssid="ss-ct-old-22d",
+                cloneid="2002",
+                client="vm-archive-01",
+                saveset_name="vm:archive-01:vcenter01",
+                target_dd="dd01",
+                pool_name="DD01_Backup_Pool",
+                mtree_name="/data/col1/nw_dd01_vm",
+                created_at=self.now - timedelta(days=22),
+                retention_expires_at=self.now + timedelta(days=150),
+                logical_gib=1_350.0,
+                estimated_post_comp_gib=450.0,
+            ),
+            CloudTierCandidate(
+                ssid="ss-ct-recent-5d",
+                cloneid="2003",
+                client="web-01.corp.local",
+                saveset_name="/var/www",
+                target_dd="dd01",
+                pool_name="DD01_Backup_Pool",
+                mtree_name="/data/col1/nw_dd01_web",
+                created_at=self.now - timedelta(days=5),
+                retention_expires_at=self.now + timedelta(days=25),
+                logical_gib=1_800.0,
+                estimated_post_comp_gib=600.0,
+            ),
+        ]
+
 
 class MockNetWorkerAdapter(NetWorkerAdapter):
     """NetWorker adapter backed by `MockEnvironment`."""
@@ -272,6 +373,9 @@ class MockNetWorkerAdapter(NetWorkerAdapter):
         self.env = env
         self.restarted_jobs: list[str] = []
         self.steered_actions: list[tuple[str, str, str]] = []
+        self.purged_ssids: list[str] = []
+        self.nsrim_runs: int = 0
+        self.staged_to_cloud: list[tuple[str, str]] = []
 
     def count_active_jobs(self) -> int:
         return self.env.active_jobs
@@ -305,6 +409,28 @@ class MockNetWorkerAdapter(NetWorkerAdapter):
                 return True, f"[MOCK] Steered {tree.tree_id} -> pool={target_pool}, dd={target_dd}"
         return False, f"[MOCK] Workflow {tree.tree_id} not found"
 
+    def list_stale_savesets(self) -> list[StaleSaveset]:
+        return list(self.env.stale_savesets)
+
+    def purge_saveset(self, saveset: StaleSaveset) -> tuple[bool, str]:
+        self.purged_ssids.append(saveset.ssid)
+        self.env.stale_savesets = [s for s in self.env.stale_savesets if s.ssid != saveset.ssid]
+        return True, f"[MOCK] Purged {saveset.ssid}/{saveset.cloneid} ({saveset.state})"
+
+    def run_nsrim_expire(self) -> tuple[bool, str]:
+        self.nsrim_runs += 1
+        return True, "[MOCK] Ran nsrim -X"
+
+    def list_cloud_tier_candidates(self) -> list[CloudTierCandidate]:
+        return sorted(self.env.cloud_candidates, key=lambda c: c.created_at)
+
+    def stage_saveset_to_cloud(
+        self, candidate: CloudTierCandidate, target_cloud_pool: str
+    ) -> tuple[bool, str]:
+        self.staged_to_cloud.append((candidate.ssid, target_cloud_pool))
+        candidate.already_on_cloud_tier = True
+        return True, f"[MOCK] Staged {candidate.ssid} -> {target_cloud_pool}"
+
 
 class MockDataDomainAdapter(DataDomainAdapter):
     """Data Domain adapter backed by `MockEnvironment`."""
@@ -314,6 +440,18 @@ class MockDataDomainAdapter(DataDomainAdapter):
     def __init__(self, env: MockEnvironment, name: str) -> None:
         self.env = env
         self.name = name
+        self.clean_started: int = 0
+        self.data_movement_started: int = 0
 
     def get_status(self) -> DataDomainStatus:
         return self.env.data_domains[self.name]
+
+    def start_filesys_clean(self) -> tuple[bool, str]:
+        self.clean_started += 1
+        self.env.data_domains[self.name].clean_running = True
+        return True, f"[MOCK] Started filesys clean on {self.name}"
+
+    def start_data_movement(self, mtrees: list[str] | None = None) -> tuple[bool, str]:
+        self.data_movement_started += 1
+        self.env.data_domains[self.name].data_movement_running = True
+        return True, f"[MOCK] Started data-movement on {self.name} (mtrees={mtrees or 'all'})"

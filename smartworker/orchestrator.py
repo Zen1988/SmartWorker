@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from smartworker.adapters.base import DataDomainAdapter, NetWorkerAdapter
 from smartworker.config import SmartWorkerConfig
 from smartworker.db import StateStore
+from smartworker.engines.cleanup_engine import evaluate_and_cleanup
+from smartworker.engines.cloud_tier_engine import evaluate_and_offload_to_cloud_tier
 from smartworker.engines.growth_engine import detect_growth_anomalies
 from smartworker.engines.reconciler import reconcile_state
 from smartworker.engines.retry_engine import evaluate_and_retry_jobs
@@ -97,6 +99,7 @@ class SmartWorkerOrchestrator:
 
         # 1. Pull live telemetry from Data Domains & NetWorker
         dd_statuses = [dd.get_status() for dd in self.dd_adapters]
+        dd_adapters_by_name = {status.name: adapter for status, adapter in zip(dd_statuses, self.dd_adapters)}
         workflows = self.nw.list_workflow_trees()
 
         retry_since = now_dt - timedelta(hours=self.cfg.retry.retry_lookback_hours)
@@ -104,6 +107,8 @@ class SmartWorkerOrchestrator:
 
         saveset_since = now_dt - timedelta(days=max(45, self.cfg.growth.lookback_fulls * 8))
         full_savesets = self.nw.list_recent_full_savesets(since=saveset_since)
+        stale_savesets = self.nw.list_stale_savesets()
+        cloud_candidates = self.nw.list_cloud_tier_candidates()
 
         _enrich_workflow_sizes(
             workflows,
@@ -147,7 +152,39 @@ class SmartWorkerOrchestrator:
         if retry_decisions:
             self.store.record_retry_decisions(run_id, mode, now_dt, retry_decisions)
 
-        # 5. Deterministic capacity-aware Data Domain steering & what-if simulation
+        # 5. Tier 1 Relief: Stale/Expired/Aborted saveset cleanup + nsrim -X + DD filesys clean
+        cleanup_decisions, cleanup_maint, cleanup_reclaim_by_dd = evaluate_and_cleanup(
+            nw=self.nw,
+            dd_adapters_by_name=dd_adapters_by_name,
+            dd_statuses=dd_statuses,
+            stale_savesets=stale_savesets,
+            cfg=self.cfg.cleanup,
+            now=now_dt,
+            apply=apply,
+        )
+        if cleanup_decisions:
+            self.store.record_cleanup_decisions(run_id, mode, now_dt, cleanup_decisions)
+
+        # 6. Tier 2 Relief: Move oldest eligible Active Tier objects -> Cloud Tier
+        cloud_decisions, cloud_maint, cloud_relief_by_dd, cloud_add_by_dd = evaluate_and_offload_to_cloud_tier(
+            nw=self.nw,
+            dd_adapters_by_name=dd_adapters_by_name,
+            dd_statuses=dd_statuses,
+            candidates=cloud_candidates,
+            active_pending_reclaim_by_dd=active_pending_by_dd,
+            cleanup_reclaim_by_dd=cleanup_reclaim_by_dd,
+            cfg=self.cfg.cloud_tier,
+            now=now_dt,
+            apply=apply,
+        )
+        if cloud_decisions:
+            self.store.record_cloud_tier_decisions(run_id, mode, now_dt, cloud_decisions)
+
+        all_maintenance = cleanup_maint + cloud_maint
+        if all_maintenance:
+            self.store.record_maintenance_actions(run_id, mode, now_dt, all_maintenance)
+
+        # 7. Tier 3 Relief: Cross-DD workflow steering (only if still >= 85% after Tier 1 + Tier 2!)
         steering_evals, dd_projections, notes = evaluate_and_steer(
             nw=self.nw,
             store=self.store,
@@ -158,6 +195,9 @@ class SmartWorkerOrchestrator:
             cfg=self.cfg.steering,
             now=now_dt,
             apply=apply,
+            cleanup_reclaim_by_dd=cleanup_reclaim_by_dd,
+            cloud_relief_by_dd=cloud_relief_by_dd,
+            cloud_add_by_dd=cloud_add_by_dd,
         )
         if steering_evals:
             self.store.record_steering_decisions(run_id, mode, now_dt, steering_evals)
@@ -170,6 +210,9 @@ class SmartWorkerOrchestrator:
             "retries_planned_or_run": sum(1 for d in retry_decisions if d.decision == "RETRY"),
             "retries_blocked_cred": sum(1 for d in retry_decisions if d.decision == "BLOCK_CREDENTIAL"),
             "growth_anomalies": len(anomalies),
+            "stale_purged": sum(1 for c in cleanup_decisions if c.decision == "PURGE"),
+            "cloud_offloaded": sum(1 for c in cloud_decisions if c.decision == "MOVE_TO_CLOUD"),
+            "maintenance_actions": len(all_maintenance),
             "steering_selected": sum(1 for e in steering_evals if e.decision == "SELECTED"),
             "steering_skipped": sum(1 for e in steering_evals if e.decision != "SELECTED"),
         }
@@ -190,4 +233,7 @@ class SmartWorkerOrchestrator:
             steering_evaluations=steering_evals,
             dd_projections=dd_projections,
             notes=notes,
+            cleanup_decisions=cleanup_decisions,
+            maintenance_actions=all_maintenance,
+            cloud_tier_decisions=cloud_decisions,
         )

@@ -61,6 +61,24 @@ class DataDomainRestAdapter(DataDomainAdapter):
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             raise AdapterError(f"Data Domain REST GET {path} failed for {self.cfg.name}: {exc}") from exc
 
+    def _put(self, path: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "X-DD-AUTH-TOKEN": token,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="PUT",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.cfg.timeout_sec, context=self._ssl_ctx) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else {}
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise AdapterError(f"Data Domain REST PUT {path} failed for {self.cfg.name}: {exc}") from exc
+
     def get_status(self) -> DataDomainStatus:
         token = self._authenticate()
         fs = self._get("/rest/v1.0/dd-systems/0/file-systems", token)
@@ -93,6 +111,24 @@ class DataDomainRestAdapter(DataDomainAdapter):
         except AdapterError:
             pass
 
+        # Optional DD Cloud Tier & data-movement telemetry
+        cloud_enabled = False
+        cloud_total_gib = 0.0
+        cloud_used_gib = 0.0
+        cloud_unit_name: str | None = None
+        dm_running = False
+        cloud_tier = fs.get("cloud_capacity") or {}
+        if cloud_tier and float(cloud_tier.get("total", 0.0) or 0.0) > 0:
+            cloud_enabled = True
+            cloud_total_gib = float(cloud_tier.get("total", 0.0)) / BYTES_PER_GIB
+            cloud_used_gib = float(cloud_tier.get("used", 0.0) or 0.0) / BYTES_PER_GIB
+            cloud_unit_name = str(cloud_tier.get("unit_name", f"{self.cfg.name}-cloud"))
+        try:
+            dm = self._get("/rest/v1.0/dd-systems/0/data-movement", token)
+            dm_running = str(dm.get("state", dm.get("status", ""))).lower() in ("running", "in_progress")
+        except AdapterError:
+            pass
+
         return DataDomainStatus(
             name=self.cfg.name,
             total_gib=total_bytes / BYTES_PER_GIB,
@@ -103,4 +139,22 @@ class DataDomainRestAdapter(DataDomainAdapter):
             clean_running=clean_running,
             mtree_usage_gib=mtree_usage,
             source_backend="rest",
+            cloud_tier_enabled=cloud_enabled,
+            cloud_total_gib=cloud_total_gib,
+            cloud_used_gib=cloud_used_gib,
+            cloud_unit_name=cloud_unit_name,
+            data_movement_running=dm_running,
         )
+
+    def start_filesys_clean(self) -> tuple[bool, str]:
+        token = self._authenticate()
+        self._put("/rest/v1.0/dd-systems/0/file-systems/clean", token, {"operation": "start"})
+        return True, f"DD REST filesys clean started on {self.cfg.name}"
+
+    def start_data_movement(self, mtrees: list[str] | None = None) -> tuple[bool, str]:
+        token = self._authenticate()
+        body: dict[str, Any] = {"operation": "start"}
+        if mtrees:
+            body["mtrees"] = mtrees
+        self._put("/rest/v1.0/dd-systems/0/data-movement", token, body)
+        return True, f"DD REST data-movement started on {self.cfg.name}"

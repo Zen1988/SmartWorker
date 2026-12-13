@@ -13,12 +13,15 @@ from smartworker.adapters.base import (
 )
 from smartworker.adapters.datadomain_ssh import (
     parse_dd_clean_status,
+    parse_dd_cloud_df_output,
+    parse_dd_data_movement_status,
     parse_dd_df_output,
     parse_dd_mtree_list,
 )
 from smartworker.adapters.mock import MockEnvironment, MockNetWorkerAdapter
 from smartworker.adapters.networker_cli import (
     parse_mminfo_csv,
+    parse_mminfo_stale_csv,
     parse_nsradmin_blocks,
     parse_nsrinfo_verbose,
 )
@@ -137,6 +140,39 @@ Name                      Pre-Comp (GiB)   Status
 
         fb = FallbackNetWorkerAdapter(primary=_BrokenNW(env), secondary=secondary)
         self.assertEqual(fb.count_active_jobs(), 0)
+
+    def test_parse_dd_cloud_df_and_data_movement(self) -> None:
+        sample = """
+Active Tier:
+Resource           Size GiB    Used GiB   Avail GiB   Use%   Cleanable GiB*
+----------------   --------   ---------   ---------   ----   --------------
+/data: post-comp   100000.0    86500.0     13500.0    87%           2100.0
+
+Cloud Tier:
+Resource           Size GiB    Used GiB   Avail GiB   Use%
+----------------   --------   ---------   ---------   ----
+dd01-cloud-s3      200000.0     80000.0    120000.0    40%
+"""
+        enabled, total, used, unit = parse_dd_cloud_df_output(sample)
+        self.assertTrue(enabled)
+        self.assertAlmostEqual(total, 200000.0)
+        self.assertAlmostEqual(used, 80000.0)
+        self.assertEqual(unit, "dd01-cloud-s3")
+        self.assertTrue(parse_dd_data_movement_status("Data-movement is currently running (phase 2)."))
+        self.assertFalse(parse_dd_data_movement_status("Data-movement: idle. Last run completed."))
+
+    def test_parse_mminfo_stale_csv(self) -> None:
+        sample = (
+            "ssid|cloneid|client|name|ssflags|clflags|savetime|ssretent|totalsize|volume|pool|nsavetime\n"
+            "5001|901|app01|/data|vFa| |2026-12-10 01:00:00|2026-12-24 01:00:00|322122547200|DD01.001|DD01_Pool|1796864400\n"
+            "5002|902|old01|/opt|vFE|E|2026-10-01 01:00:00|2026-11-01 01:00:00|644245094400|DD01.001|DD01_Pool|1790816400\n"
+        )
+        rows = parse_mminfo_stale_csv(sample, pool_to_dd={"DD01_Pool": "dd01"})
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0].state, "aborted")
+        self.assertEqual(rows[0].target_dd, "dd01")
+        self.assertAlmostEqual(rows[0].logical_gib, 300.0, places=1)
+        self.assertEqual(rows[1].state, "recyclable")
 
 
 if __name__ == "__main__":

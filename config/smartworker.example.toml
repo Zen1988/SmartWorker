@@ -73,3 +73,30 @@ retry_lookback_hours = 24
 allowed_hours_start = 0
 allowed_hours_end = 23
 rules_file = "retry_rules.example.json"
+
+[cleanup]
+# Tier 1 Relief: purge expired/recyclable/aborted/suspect savesets & trigger DD cleaning
+enabled = true
+aborted_grace_hours = 48
+purge_aborted_incomplete = true
+purge_expired_recyclable = true
+purge_suspect = true
+run_nsrim_after_purge = true
+dd_clean_min_cleanable_gib = 1000.0
+dd_clean_min_cleanable_pct = 5.0
+dd_clean_min_interval_days = 3
+
+[cloud_tier]
+# Tier 2 Relief: move oldest active-tier objects (>= min_object_age_days) to Cloud Tier
+enabled = true
+trigger_active_pct = 82.0
+target_active_after_offload_pct = 78.0
+min_object_age_days = 14
+cloud_max_after_move_pct = 85.0
+# mode: "auto" (DD data-movement if DD Cloud Tier enabled, else NetWorker nsrstage), "dd_data_movement", or "nw_stage"
+mode = "auto"
+
+[cloud_tier.cloud_pool_map_by_dd]
+# Optional NetWorker Cloud Tier / CloudBoost pool per DD when using nsrstage
+dd01 = "DD01_CloudTier_Pool"
+dd02 = "DD02_CloudTier_Pool"

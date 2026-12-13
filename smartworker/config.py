@@ -149,6 +149,30 @@ class RetryConfig:
 
 
 @dataclass(slots=True)
+class CleanupConfig:
+    enabled: bool = True
+    aborted_grace_hours: int = 48
+    purge_aborted_incomplete: bool = True
+    purge_expired_recyclable: bool = True
+    purge_suspect: bool = True
+    run_nsrim_after_purge: bool = True
+    dd_clean_min_cleanable_gib: float = 1000.0
+    dd_clean_min_cleanable_pct: float = 5.0
+    dd_clean_min_interval_days: int = 3
+
+
+@dataclass(slots=True)
+class CloudTierConfig:
+    enabled: bool = True
+    trigger_active_pct: float = 82.0
+    target_active_after_offload_pct: float = 78.0
+    min_object_age_days: int = 14
+    cloud_max_after_move_pct: float = 85.0
+    mode: str = "auto"  # auto | dd_data_movement | nw_stage
+    cloud_pool_map_by_dd: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class SmartWorkerConfig:
     db_path: str = "smartworker.db"
     require_quiet_window: bool = True
@@ -157,6 +181,8 @@ class SmartWorkerConfig:
     steering: SteeringConfig = field(default_factory=SteeringConfig)
     growth: GrowthConfig = field(default_factory=GrowthConfig)
     retry: RetryConfig = field(default_factory=RetryConfig)
+    cleanup: CleanupConfig = field(default_factory=CleanupConfig)
+    cloud_tier: CloudTierConfig = field(default_factory=CloudTierConfig)
     retry_rules: list[RetryRule] = field(default_factory=lambda: list(DEFAULT_RETRY_RULES))
 
     def resolve_password(self, env_var: str) -> str:
@@ -191,6 +217,8 @@ def load_config(path: str | Path | None = None) -> SmartWorkerConfig:
     steering_raw = data.get("steering", {})
     growth_raw = data.get("growth", {})
     retry_raw = data.get("retry", {})
+    cleanup_raw = data.get("cleanup", {})
+    cloud_raw = data.get("cloud_tier", {})
 
     nw_cfg = NetWorkerConfig(
         backend=nw_raw.get("backend", "auto"),
@@ -259,6 +287,28 @@ def load_config(path: str | Path | None = None) -> SmartWorkerConfig:
         rules_file=retry_raw.get("rules_file"),
     )
 
+    cleanup_cfg = CleanupConfig(
+        enabled=bool(cleanup_raw.get("enabled", True)),
+        aborted_grace_hours=int(cleanup_raw.get("aborted_grace_hours", 48)),
+        purge_aborted_incomplete=bool(cleanup_raw.get("purge_aborted_incomplete", True)),
+        purge_expired_recyclable=bool(cleanup_raw.get("purge_expired_recyclable", True)),
+        purge_suspect=bool(cleanup_raw.get("purge_suspect", True)),
+        run_nsrim_after_purge=bool(cleanup_raw.get("run_nsrim_after_purge", True)),
+        dd_clean_min_cleanable_gib=float(cleanup_raw.get("dd_clean_min_cleanable_gib", 1000.0)),
+        dd_clean_min_cleanable_pct=float(cleanup_raw.get("dd_clean_min_cleanable_pct", 5.0)),
+        dd_clean_min_interval_days=int(cleanup_raw.get("dd_clean_min_interval_days", 3)),
+    )
+
+    cloud_cfg = CloudTierConfig(
+        enabled=bool(cloud_raw.get("enabled", True)),
+        trigger_active_pct=float(cloud_raw.get("trigger_active_pct", 82.0)),
+        target_active_after_offload_pct=float(cloud_raw.get("target_active_after_offload_pct", 78.0)),
+        min_object_age_days=int(cloud_raw.get("min_object_age_days", 14)),
+        cloud_max_after_move_pct=float(cloud_raw.get("cloud_max_after_move_pct", 85.0)),
+        mode=str(cloud_raw.get("mode", "auto")),
+        cloud_pool_map_by_dd=dict(cloud_raw.get("cloud_pool_map_by_dd", {})),
+    )
+
     rules = list(DEFAULT_RETRY_RULES)
     if retry_cfg.rules_file:
         rules_path = Path(retry_cfg.rules_file)
@@ -274,5 +324,7 @@ def load_config(path: str | Path | None = None) -> SmartWorkerConfig:
         steering=steering_cfg,
         growth=growth_cfg,
         retry=retry_cfg,
+        cleanup=cleanup_cfg,
+        cloud_tier=cloud_cfg,
         retry_rules=rules,
     )
