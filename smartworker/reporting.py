@@ -18,6 +18,22 @@ def render_text_report(report: RunReport) -> str:
         lines.append(f"\n[ABORTED] {report.aborted_reason}")
         return "\n".join(lines)
 
+    # 0. Operational Incident Advisories (Read-Only DD / Stuck Zombie Jobs / Restart NetWorker Suggestion)
+    if report.incidents:
+        lines.append("\n[!] INCIDENT ADVISORIES & OPERATOR RUNBOOK")
+        for inc in report.incidents:
+            lines.append(f"  *** [{inc.severity}] {inc.title} ({inc.incident_code}) ***")
+            lines.append(f"      Recommended Action: {inc.recommended_action}")
+            lines.append(f"      Summary: {inc.summary}")
+            if inc.readonly_devices:
+                lines.append(f"      Read-Only Devices: {', '.join(inc.readonly_devices)}")
+            if inc.stuck_job_ids:
+                lines.append(f"      Stuck/Zombie Jobs: {', '.join(inc.stuck_job_ids)}")
+            if inc.runbook_steps:
+                lines.append("      Recommended Runbook:")
+                for idx, step in enumerate(inc.runbook_steps, start=1):
+                    lines.append(f"        {idx}. {step}")
+
     # 1. Data Domain Capacity: Before vs. Projected After (All 3 Relief Tiers)
     lines.append("\n[1] DATA DOMAIN CAPACITY & DETERMINISTIC PROJECTION (Before -> After Play)")
     lines.append(

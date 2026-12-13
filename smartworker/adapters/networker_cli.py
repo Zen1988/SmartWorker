@@ -16,9 +16,11 @@ from typing import Any
 from smartworker.adapters.base import AdapterError, NetWorkerAdapter
 from smartworker.config import NetWorkerConfig
 from smartworker.models import (
+    ActiveJob,
     CloudTierCandidate,
     FailedJob,
     FileIndexEntry,
+    NetWorkerDevice,
     SavesetRecord,
     StaleSaveset,
     WorkflowTree,
@@ -239,6 +241,58 @@ class NetWorkerCliAdapter(NetWorkerAdapter):
         query = ". type: save job; job state: ACTIVE\nprint\n"
         out = self._run_cmd([self._bin("jobquery")], stdin_text=query)
         return len(parse_nsradmin_blocks(out))
+
+    def list_active_jobs(self) -> list[ActiveJob]:
+        query = ". type: save job; job state: ACTIVE\nprint\n"
+        out = self._run_cmd([self._bin("jobquery")], stdin_text=query)
+        jobs: list[ActiveJob] = []
+        for blk in parse_nsradmin_blocks(out):
+            start_ts = blk.get("start time", "")
+            started_at = (
+                datetime.fromtimestamp(int(start_ts), tz=timezone.utc)
+                if start_ts.isdigit()
+                else datetime.now(timezone.utc)
+            )
+            pid_str = blk.get("process id", "")
+            jobs.append(
+                ActiveJob(
+                    job_id=blk.get("job id", ""),
+                    policy_name=blk.get("policy name", ""),
+                    workflow_name=blk.get("workflow name", ""),
+                    action_name=blk.get("action name", ""),
+                    client=blk.get("host", blk.get("name", "")),
+                    started_at=started_at,
+                    state=blk.get("job state", "ACTIVE").upper(),
+                    device_name=blk.get("device", ""),
+                    pid=int(pid_str) if pid_str.isdigit() else None,
+                )
+            )
+        return jobs
+
+    def list_devices(self) -> list[NetWorkerDevice]:
+        dev_out = self._run_cmd(
+            [self._bin("nsradmin"), "-i", "-"],
+            stdin_text=". type: NSR device\nshow name; device access information; pool; enabled; read only; volume name\nprint\n",
+        )
+        devices: list[NetWorkerDevice] = []
+        for blk in parse_nsradmin_blocks(dev_out):
+            access = blk.get("device access information", "")
+            dd_name = access.split(":", 1)[0].strip().split(".", 1)[0] if ":" in access else ""
+            enabled_str = blk.get("enabled", "Yes").lower()
+            ro_str = blk.get("read only", "No").lower()
+            devices.append(
+                NetWorkerDevice(
+                    name=blk.get("name", ""),
+                    pool_name=blk.get("pool", ""),
+                    target_dd=dd_name,
+                    access_info=access,
+                    enabled=enabled_str in ("yes", "true"),
+                    read_only=ro_str in ("yes", "true") or enabled_str == "read-only",
+                    service_mode=enabled_str == "service",
+                    volume_name=blk.get("volume name", ""),
+                )
+            )
+        return devices
 
     def list_failed_jobs(self, since: datetime) -> list[FailedJob]:
         query = ". completion status: failed\nprint\n"

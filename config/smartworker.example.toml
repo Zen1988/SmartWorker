@@ -100,3 +100,10 @@ mode = "auto"
 # Optional NetWorker Cloud Tier / CloudBoost pool per DD when using nsrstage
 dd01 = "DD01_CloudTier_Pool"
 dd02 = "DD02_CloudTier_Pool"
+
+[incidents]
+# Detect storage-full -> stuck/zombie jobs -> DD read-only -> failure storm cascade
+enabled = true
+stuck_job_hours = 12.0
+failure_storm_threshold = 3
+dd_critical_full_pct = 95.0

@@ -50,12 +50,14 @@ def evaluate_and_retry_jobs(
     rules: list[RetryRule],
     now: datetime,
     apply: bool,
+    readonly_dds: set[str] | None = None,
 ) -> list[RetryDecision]:
     """Classify failed jobs and execute safe retries when `apply=True`."""
     if not cfg.enabled:
         return []
 
     decisions: list[RetryDecision] = []
+    ro_dd_set = readonly_dds or set()
     since_day = now - timedelta(hours=24)
     in_window = _is_within_allowed_window(now, cfg.allowed_hours_start, cfg.allowed_hours_end)
 
@@ -95,7 +97,7 @@ def evaluate_and_retry_jobs(
                     decision="BLOCK_CAPACITY",
                     reason=(
                         f"Capacity/media full matched [{rule_id}] — blind retry BLOCKED; "
-                        "deferred to Data Domain steering engine."
+                        "deferred to Data Domain steering / incident recovery."
                     ),
                 )
             )
@@ -130,6 +132,25 @@ def evaluate_and_retry_jobs(
                     matched_pattern=None,
                     decision="ALERT_UNKNOWN",
                     reason="Unclassified failure — not auto-retried by default; inspect job logs.",
+                )
+            )
+            continue
+
+        # Safety guard: do NOT retry transient failures onto a DD currently marked read-only!
+        if job.target_dd and job.target_dd in ro_dd_set:
+            decisions.append(
+                RetryDecision(
+                    job_id=job.job_id,
+                    tree_id=tree_id,
+                    client=job.client,
+                    category=category,
+                    matched_rule_id=rule_id,
+                    matched_pattern=pattern,
+                    decision="BLOCK_DD_READONLY",
+                    reason=(
+                        f"Transient error [{rule_id}], but target DD '{job.target_dd}' is currently READ-ONLY — "
+                        "holding retry until NetWorker service restart & DD read-write recovery complete."
+                    ),
                 )
             )
             continue

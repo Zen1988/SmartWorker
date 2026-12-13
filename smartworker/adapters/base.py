@@ -7,10 +7,12 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 
 from smartworker.models import (
+    ActiveJob,
     CloudTierCandidate,
     DataDomainStatus,
     FailedJob,
     FileIndexEntry,
+    NetWorkerDevice,
     SavesetRecord,
     StaleSaveset,
     WorkflowTree,
@@ -31,6 +33,14 @@ class NetWorkerAdapter(ABC):
     @abstractmethod
     def count_active_jobs(self) -> int:
         """Return count of currently active backup/clone jobs."""
+
+    def list_active_jobs(self) -> list[ActiveJob]:
+        """Return detailed active jobs (used to distinguish healthy jobs vs. stuck/zombie jobs)."""
+        return []
+
+    def list_devices(self) -> list[NetWorkerDevice]:
+        """Return NetWorker DD Boost device states (read_only, enabled, service_mode, sessions)."""
+        return []
 
     @abstractmethod
     def list_failed_jobs(self, since: datetime) -> list[FailedJob]:
@@ -125,6 +135,12 @@ class FallbackNetWorkerAdapter(NetWorkerAdapter):
 
     def count_active_jobs(self) -> int:
         return self._call("count_active_jobs")
+
+    def list_active_jobs(self) -> list[ActiveJob]:
+        return self._call("list_active_jobs")
+
+    def list_devices(self) -> list[NetWorkerDevice]:
+        return self._call("list_devices")
 
     def list_failed_jobs(self, since: datetime) -> list[FailedJob]:
         return self._call("list_failed_jobs", since)

@@ -11,6 +11,7 @@ from smartworker.db import StateStore
 from smartworker.engines.cleanup_engine import evaluate_and_cleanup
 from smartworker.engines.cloud_tier_engine import evaluate_and_offload_to_cloud_tier
 from smartworker.engines.growth_engine import detect_growth_anomalies
+from smartworker.engines.incident_engine import detect_incidents, find_stuck_jobs
 from smartworker.engines.reconciler import reconcile_state
 from smartworker.engines.retry_engine import evaluate_and_retry_jobs
 from smartworker.engines.steering_engine import evaluate_and_steer
@@ -47,7 +48,7 @@ def _enrich_workflow_sizes(
 
 
 class SmartWorkerOrchestrator:
-    """Runs the full daily healthcheck, retry, growth analysis, and DD steering pipeline."""
+    """Runs the full daily healthcheck, retry, growth analysis, incident detection, and 3-tier relief pipeline."""
 
     def __init__(
         self,
@@ -71,12 +72,21 @@ class SmartWorkerOrchestrator:
         mode = "apply" if apply else "dry_run"
         run_id = f"run-{now_dt.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
-        active_jobs = self.nw.count_active_jobs()
+        active_job_records = self.nw.list_active_jobs()
+        stuck_preview = find_stuck_jobs(active_job_records, self.cfg.incidents.stuck_job_hours, now_dt)
+        if active_job_records:
+            active_jobs = len(active_job_records)
+            healthy_active_jobs = max(0, active_jobs - len(stuck_preview))
+        else:
+            active_jobs = self.nw.count_active_jobs()
+            healthy_active_jobs = active_jobs
+
         self.store.start_run(run_id=run_id, started_at=now_dt, mode=mode, active_jobs=active_jobs)
 
-        if self.cfg.require_quiet_window and active_jobs > 0 and not force:
+        # Only abort for HEALTHY running backups; stuck/zombie jobs must NOT blind incident diagnostics!
+        if self.cfg.require_quiet_window and healthy_active_jobs > 0 and not force:
             reason = (
-                f"Quiet-window guard: {active_jobs} active backup job(s) currently running. "
+                f"Quiet-window guard: {healthy_active_jobs} active backup job(s) currently running. "
                 "Re-run when idle or pass --force."
             )
             completed = datetime.now(timezone.utc)
@@ -100,6 +110,7 @@ class SmartWorkerOrchestrator:
         # 1. Pull live telemetry from Data Domains & NetWorker
         dd_statuses = [dd.get_status() for dd in self.dd_adapters]
         dd_adapters_by_name = {status.name: adapter for status, adapter in zip(dd_statuses, self.dd_adapters)}
+        devices = self.nw.list_devices()
         workflows = self.nw.list_workflow_trees()
 
         retry_since = now_dt - timedelta(hours=self.cfg.retry.retry_lookback_hours)
@@ -139,7 +150,10 @@ class SmartWorkerOrchestrator:
         if anomalies:
             self.store.record_growth_anomalies(run_id, now_dt, anomalies)
 
-        # 4. Smart failure classification & auto-retry
+        # 4. Smart failure classification & auto-retry (holds retries targeting read-only DDs)
+        readonly_dd_names = {d.name for d in dd_statuses if d.status == "read_only"} | {
+            dev.target_dd for dev in devices if (dev.read_only or dev.service_mode) and dev.target_dd
+        }
         retry_decisions = evaluate_and_retry_jobs(
             nw=self.nw,
             store=self.store,
@@ -148,9 +162,22 @@ class SmartWorkerOrchestrator:
             rules=self.cfg.retry_rules,
             now=now_dt,
             apply=apply,
+            readonly_dds=readonly_dd_names,
         )
         if retry_decisions:
             self.store.record_retry_decisions(run_id, mode, now_dt, retry_decisions)
+
+        # 4b. Incident Correlation: detect DD read-only + stuck/zombie jobs + failure storm cascade
+        incidents, readonly_devices, stuck_jobs = detect_incidents(
+            dd_statuses=dd_statuses,
+            devices=devices,
+            active_jobs=active_job_records,
+            retry_decisions=retry_decisions,
+            cfg=self.cfg.incidents,
+            now=now_dt,
+        )
+        if incidents:
+            self.store.record_incidents(run_id, now_dt, incidents)
 
         # 5. Tier 1 Relief: Stale/Expired/Aborted saveset cleanup + nsrim -X + DD filesys clean
         cleanup_decisions, cleanup_maint, cleanup_reclaim_by_dd = evaluate_and_cleanup(
@@ -210,15 +237,15 @@ class SmartWorkerOrchestrator:
             "retries_planned_or_run": sum(1 for d in retry_decisions if d.decision == "RETRY"),
             "retries_blocked_cred": sum(1 for d in retry_decisions if d.decision == "BLOCK_CREDENTIAL"),
             "growth_anomalies": len(anomalies),
+            "incidents": len(incidents),
+            "suggest_networker_restart": any(i.suggest_networker_restart for i in incidents),
             "stale_purged": sum(1 for c in cleanup_decisions if c.decision == "PURGE"),
             "cloud_offloaded": sum(1 for c in cloud_decisions if c.decision == "MOVE_TO_CLOUD"),
             "maintenance_actions": len(all_maintenance),
             "steering_selected": sum(1 for e in steering_evals if e.decision == "SELECTED"),
             "steering_skipped": sum(1 for e in steering_evals if e.decision != "SELECTED"),
         }
-        self.store.finish_run(run_id, completed_at, aborted_reason=None, summary=summary)
-
-        return RunReport(
+        report = RunReport(
             run_id=run_id,
             started_at=now_dt,
             completed_at=completed_at,
@@ -236,4 +263,15 @@ class SmartWorkerOrchestrator:
             cleanup_decisions=cleanup_decisions,
             maintenance_actions=all_maintenance,
             cloud_tier_decisions=cloud_decisions,
+            incidents=incidents,
+            readonly_devices=readonly_devices,
+            stuck_jobs=stuck_jobs,
         )
+        self.store.finish_run(
+            run_id,
+            completed_at,
+            aborted_reason=None,
+            summary=summary,
+            report=report.to_dict(),
+        )
+        return report

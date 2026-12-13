@@ -312,6 +312,54 @@ class CloudTierDecision:
 
 
 @dataclass(slots=True)
+class NetWorkerDevice:
+    """State of a NetWorker DD Boost device (tracks read-only / service / disabled flags)."""
+
+    name: str
+    pool_name: str
+    target_dd: str
+    access_info: str = ""
+    enabled: bool = True
+    read_only: bool = False
+    service_mode: bool = False
+    active_sessions: int = 0
+    volume_name: str = ""
+
+
+@dataclass(slots=True)
+class ActiveJob:
+    """An active NetWorker job with start timestamp to detect stale/stuck/zombie processes."""
+
+    job_id: str
+    policy_name: str
+    workflow_name: str
+    action_name: str
+    client: str
+    started_at: datetime
+    state: str = "ACTIVE"  # ACTIVE | STALE | ZOMBIE | HUNG
+    device_name: str = ""
+    target_dd: str = ""
+    pid: int | None = None
+
+
+@dataclass(slots=True)
+class IncidentAdvisory:
+    """High-level operational incident & remediation recommendation (e.g., restart NetWorker service)."""
+
+    incident_code: str  # READONLY_ZOMBIE_CASCADE | DD_READONLY_STORM | STUCK_ZOMBIE_JOBS | DEVICE_READONLY
+    severity: str  # CRITICAL | WARNING
+    recommended_action: str  # SUGGEST_RESTART_NETWORKER_SERVICE | SUGGEST_CLEAR_READONLY_AND_FREE_SPACE | SUGGEST_INSPECT_STUCK_JOBS
+    suggest_networker_restart: bool
+    title: str
+    summary: str
+    affected_dds: list[str] = field(default_factory=list)
+    readonly_devices: list[str] = field(default_factory=list)
+    stuck_job_ids: list[str] = field(default_factory=list)
+    cascade_failure_count: int = 0
+    runbook_steps: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class DataDomainProjection:
     """Before vs. Projected After summary for one Data Domain."""
 
@@ -356,6 +404,9 @@ class RunReport:
     cleanup_decisions: list[CleanupDecision] = field(default_factory=list)
     maintenance_actions: list[MaintenanceAction] = field(default_factory=list)
     cloud_tier_decisions: list[CloudTierDecision] = field(default_factory=list)
+    incidents: list[IncidentAdvisory] = field(default_factory=list)
+    readonly_devices: list[NetWorkerDevice] = field(default_factory=list)
+    stuck_jobs: list[ActiveJob] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize run report to JSON-compatible dictionary."""

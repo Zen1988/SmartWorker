@@ -1,0 +1,633 @@
+"""Multi-tenant NetWorker Instance Manager.
+
+Large organizations often run multiple independent NetWorker servers due to licensing,
+site, or business-unit boundaries. Each managed instance owns:
+  - Its own isolated SQLite database (`<data_dir>/instances/<instance_id>/smartworker.db`)
+  - Its own SmartWorkerConfig (NetWorker host/creds, Data Domains, pools, thresholds, rules)
+  - Its own SelfMetricsRegistry, hang watchdog, and SQLite corruption auto-recovery
+  - Its own MockEnvironment (when running in mock mode)
+
+A failure, hang, or SQLite corruption in Instance 1 never impacts Instance 2.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from smartworker import __version__
+from smartworker.adapters import build_adapters
+from smartworker.adapters.mock import MockEnvironment
+from smartworker.config import (
+    DataDomainNodeConfig,
+    NetWorkerConfig,
+    SmartWorkerConfig,
+    load_config,
+)
+from smartworker.db import StateStore
+from smartworker.orchestrator import SmartWorkerOrchestrator
+from smartworker.reporting import render_text_report
+from smartworker.self_health import SelfMetricsRegistry, quarantine_and_reinit_sqlite
+
+log = logging.getLogger(__name__)
+
+INSTANCE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+
+
+def validate_instance_id(instance_id: str) -> str:
+    val = instance_id.strip()
+    if not INSTANCE_ID_RE.match(val):
+        raise ValueError(
+            "instance_id must be 1-64 chars matching [a-zA-Z0-9_-] and start with a letter or digit."
+        )
+    return val
+
+
+class InstanceContext:
+    """Isolated runtime context for a single NetWorker server instance."""
+
+    def __init__(
+        self,
+        instance_id: str,
+        display_name: str,
+        base_config: SmartWorkerConfig,
+        default_mock: bool = True,
+        mock_scenario: str = "default",
+        config_path: str | None = None,
+        max_run_duration_sec: float = 900.0,
+        max_hours_without_success: float = 26.0,
+    ) -> None:
+        self.instance_id = validate_instance_id(instance_id)
+        self.display_name = display_name or self.instance_id
+        self.config_path = config_path
+        self.base_config = base_config
+        self.default_mock = default_mock
+        self.mock_env = MockEnvironment(scenario=mock_scenario)
+        self.metrics = SelfMetricsRegistry(
+            max_run_duration_sec=max_run_duration_sec,
+            max_hours_without_success=max_hours_without_success,
+        )
+        self._lock = threading.RLock()
+
+    def _bootstrap_resync_unlocked(self, use_mock: bool | None = None) -> tuple[bool, str]:
+        """Read-only bootstrap pull from this instance's NetWorker & Data Domains after DB reinit."""
+        mock_flag = self.default_mock if use_mock is None else use_mock
+        cfg = copy.deepcopy(self.base_config)
+        now_dt = datetime.now(timezone.utc)
+        run_id = f"bootstrap-{now_dt.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+        nw, dd_adapters = build_adapters(
+            cfg, mock=mock_flag, mock_env=self.mock_env if mock_flag else None
+        )
+        dd_statuses = [dd.get_status() for dd in dd_adapters]
+        workflows = nw.list_workflow_trees()
+        saveset_since = now_dt - timedelta(days=max(45, cfg.growth.lookback_fulls * 8))
+        full_savesets = nw.list_recent_full_savesets(since=saveset_since)
+
+        store = StateStore(cfg.db_path)
+        try:
+            store.start_run(run_id, now_dt, mode="bootstrap_resync", active_jobs=0)
+            store.record_dd_snapshots(run_id, now_dt, dd_statuses)
+            for wf in workflows:
+                store.upsert_workflow_state(wf, seen_at=now_dt)
+            if full_savesets:
+                store.upsert_savesets(full_savesets)
+            summary = {
+                "instance_id": self.instance_id,
+                "mode": "bootstrap_resync",
+                "dds_synced": len(dd_statuses),
+                "workflows_synced": len(workflows),
+                "savesets_synced": len(full_savesets),
+            }
+            store.finish_run(run_id, datetime.now(timezone.utc), aborted_reason=None, summary=summary)
+            self.metrics.update_store_gauges(store)
+        finally:
+            store.close()
+
+        msg = (
+            f"[{self.instance_id}] Bootstrap resync complete ({run_id}): pulled "
+            f"{len(dd_statuses)} DD(s), {len(workflows)} workflow(s), and {len(full_savesets)} full saveset(s)."
+        )
+        return True, msg
+
+    def perform_self_check(self) -> dict[str, Any]:
+        with self._lock:
+            result = self.metrics.run_self_check(
+                db_path=self.base_config.db_path,
+                bootstrap_resync_fn=lambda: self._bootstrap_resync_unlocked(),
+            )
+            if result.sqlite_ok:
+                try:
+                    store = StateStore(self.base_config.db_path)
+                    try:
+                        self.metrics.update_store_gauges(store)
+                    finally:
+                        store.close()
+                except sqlite3.DatabaseError:
+                    pass
+            data = result.to_dict()
+            data["instance_id"] = self.instance_id
+            return data
+
+    def force_reinit_db_and_resync(self) -> dict[str, Any]:
+        with self._lock:
+            now_dt = datetime.now(timezone.utc)
+            quarantined, reinit_msg = quarantine_and_reinit_sqlite(self.base_config.db_path, now=now_dt)
+            self.metrics.db_recoveries_total += 1
+            self.metrics.recovery_history.append(
+                {
+                    "recovered_at": now_dt.isoformat(),
+                    "quarantined_path": quarantined,
+                    "reason": f"[{self.instance_id}] Manual/API DB reinit & bootstrap resync",
+                }
+            )
+            ok, resync_msg = self._bootstrap_resync_unlocked()
+            sc = self.perform_self_check()
+            return {
+                "instance_id": self.instance_id,
+                "status": "reinitialized",
+                "quarantined_path": quarantined,
+                "reinit_message": reinit_msg,
+                "bootstrap_resync_ok": ok,
+                "bootstrap_resync_message": resync_msg,
+                "self_check": sc,
+            }
+
+    def simulate_db_corruption_mock_only(self) -> dict[str, Any]:
+        if not self.default_mock:
+            raise PermissionError(
+                f"Instance '{self.instance_id}' is in live mode; simulated DB corruption is only allowed in mock mode."
+            )
+        if self.base_config.db_path == ":memory:":
+            raise ValueError("Cannot simulate file corruption on an :memory: SQLite database.")
+        with self._lock:
+            p = Path(self.base_config.db_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"CORRUPTED_SQLITE_HEADER_SIMULATION_0000" * 64)
+            sc = self.perform_self_check()
+            return {
+                "instance_id": self.instance_id,
+                "simulated_corruption": True,
+                "self_check_recovery": sc,
+            }
+
+    def apply_overrides(self, overrides: Any | None) -> SmartWorkerConfig:
+        cfg = copy.deepcopy(self.base_config)
+        if overrides is None:
+            return cfg
+        for attr, target, key in (
+            ("source_high_water_pct", cfg.steering, "source_high_water_pct"),
+            ("source_target_after_move_pct", cfg.steering, "source_target_after_move_pct"),
+            ("target_eligible_max_pct", cfg.steering, "target_eligible_max_pct"),
+            ("target_max_after_move_pct", cfg.steering, "target_max_after_move_pct"),
+            ("cloud_trigger_active_pct", cfg.cloud_tier, "trigger_active_pct"),
+            ("cloud_min_object_age_days", cfg.cloud_tier, "min_object_age_days"),
+            ("cloud_max_after_move_pct", cfg.cloud_tier, "cloud_max_after_move_pct"),
+            ("aborted_grace_hours", cfg.cleanup, "aborted_grace_hours"),
+        ):
+            val = getattr(overrides, attr, None)
+            if val is not None:
+                setattr(target, key, val)
+        return cfg
+
+    def execute_run(
+        self,
+        apply: bool = False,
+        force: bool = False,
+        mock: bool | None = None,
+        mock_scenario: str | None = None,
+        overrides: Any | None = None,
+        include_text_report: bool = False,
+    ) -> dict[str, Any]:
+        use_mock = self.default_mock if mock is None else mock
+        cfg = self.apply_overrides(overrides)
+        mode = "apply" if apply else "dry_run"
+
+        with self._lock:
+            if use_mock and mock_scenario and mock_scenario != self.mock_env.scenario:
+                self.mock_env = MockEnvironment(scenario=mock_scenario)
+
+            self.metrics.run_self_check(
+                db_path=cfg.db_path,
+                bootstrap_resync_fn=lambda: self._bootstrap_resync_unlocked(use_mock=use_mock),
+            )
+            t0 = time.monotonic()
+            self.metrics.mark_run_started(stage=f"{self.instance_id}:{mode}_pipeline")
+            try:
+                nw, dd_adapters = build_adapters(
+                    cfg, mock=use_mock, mock_env=self.mock_env if use_mock else None
+                )
+                store = StateStore(cfg.db_path)
+                try:
+                    orch = SmartWorkerOrchestrator(cfg=cfg, store=store, nw=nw, dd_adapters=dd_adapters)
+                    report = orch.run(apply=apply, force=force)
+                    payload = report.to_dict()
+                    payload["instance_id"] = self.instance_id
+                    payload["instance_name"] = self.display_name
+                    payload["mock_mode"] = use_mock
+                    payload["mock_scenario"] = self.mock_env.scenario if use_mock else None
+                    if include_text_report:
+                        payload["text_report"] = render_text_report(report)
+                    self.metrics.update_store_gauges(store)
+                    status = "aborted" if report.aborted_reason else "success"
+                    self.metrics.mark_run_finished(mode, status, time.monotonic() - t0, report=payload)
+                    return payload
+                finally:
+                    store.close()
+            except Exception:
+                self.metrics.mark_run_finished(mode, "error", time.monotonic() - t0, report=None)
+                raise
+
+    def reset_mock(self, scenario: str = "default") -> dict[str, Any]:
+        with self._lock:
+            self.mock_env = MockEnvironment(scenario=scenario)
+            return {
+                "instance_id": self.instance_id,
+                "status": "reset",
+                "scenario": scenario,
+                "data_domains": list(self.mock_env.data_domains.keys()),
+                "workflows": len(self.mock_env.workflows),
+                "stale_savesets": len(self.mock_env.stale_savesets),
+                "cloud_candidates": len(self.mock_env.cloud_candidates),
+                "active_jobs": len(self.mock_env.active_job_records),
+            }
+
+    def get_state_snapshot(self, limit: int = 20) -> dict[str, Any]:
+        with self._lock:
+            try:
+                store = StateStore(self.base_config.db_path)
+            except sqlite3.DatabaseError:
+                self.perform_self_check()
+                store = StateStore(self.base_config.db_path)
+            try:
+                self.metrics.update_store_gauges(store)
+                return {
+                    "instance_id": self.instance_id,
+                    "instance_name": self.display_name,
+                    "db_path": self.base_config.db_path,
+                    "recent_runs": store.list_recent_runs(limit=limit),
+                    "workflows": store.list_workflow_states(),
+                    "pending_reclaims": store.list_pending_reclaims(status="pending"),
+                    "drift_events": store.list_recent_drift_events(limit=limit),
+                    "incidents": store.list_recent_incidents(limit=limit),
+                }
+            finally:
+                store.close()
+
+    def get_run_by_id(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            store = StateStore(self.base_config.db_path)
+            try:
+                return store.get_run_report(run_id)
+            finally:
+                store.close()
+
+    def get_sanitized_config(self) -> dict[str, Any]:
+        cfg = self.base_config
+        return {
+            "instance_id": self.instance_id,
+            "display_name": self.display_name,
+            "version": __version__,
+            "config_path": self.config_path,
+            "db_path": cfg.db_path,
+            "default_mock": self.default_mock,
+            "mock_scenario": self.mock_env.scenario if self.default_mock else None,
+            "require_quiet_window": cfg.require_quiet_window,
+            "networker": {
+                "backend": cfg.networker.backend,
+                "host": cfg.networker.host,
+                "rest_port": cfg.networker.rest_port,
+                "username": cfg.networker.username,
+                "password_env": cfg.networker.password_env,
+                "cli_via_ssh": cfg.networker.cli_via_ssh,
+            },
+            "data_domains": [
+                {
+                    "name": d.name,
+                    "host": d.host,
+                    "backend": d.backend,
+                    "rest_port": d.rest_port,
+                    "default_pool": d.default_pool,
+                }
+                for d in cfg.data_domains
+            ],
+            "steering": asdict(cfg.steering),
+            "growth": asdict(cfg.growth),
+            "retry": asdict(cfg.retry),
+            "cleanup": asdict(cfg.cleanup),
+            "cloud_tier": asdict(cfg.cloud_tier),
+            "incidents": asdict(cfg.incidents),
+            "retry_rules_count": len(cfg.retry_rules),
+        }
+
+    def summary_dict(self) -> dict[str, Any]:
+        snap = self.metrics.snapshot_json()
+        last_sc = snap["last_self_check"] or {}
+        wd = snap["watchdog"]
+        g = snap["gauges"]
+        return {
+            "instance_id": self.instance_id,
+            "display_name": self.display_name,
+            "db_path": self.base_config.db_path,
+            "default_mock": self.default_mock,
+            "mock_scenario": self.mock_env.scenario if self.default_mock else None,
+            "networker_host": self.base_config.networker.host,
+            "dd_count": len(self.mock_env.data_domains) if self.default_mock else len(self.base_config.data_domains),
+            "health_status": last_sc.get("status", "healthy" if snap["sqlite_integrity_ok"] else "unhealthy"),
+            "sqlite_ok": snap["sqlite_integrity_ok"],
+            "db_recoveries_total": snap["db_recoveries_total"],
+            "run_hung": wd["run_hung"],
+            "last_run_at": wd["last_run_at"],
+            "incidents_critical": g["incidents_critical_active"],
+            "incidents_warning": g["incidents_warning_active"],
+            "networker_restart_suggested": g["networker_restart_suggested"],
+        }
+
+
+def _inject_instance_label(prom_text: str, instance_id: str) -> str:
+    """Attach `instance="<instance_id>"` label to every metric sample line in Prometheus output."""
+    out: list[str] = []
+    for line in prom_text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        # Metric line: `metric_name{k="v"} val` OR `metric_name val`
+        parts = line.split(" ", 1)
+        if len(parts) != 2:
+            continue
+        metric_part, val_part = parts
+        if "{" in metric_part and metric_part.endswith("}"):
+            name, labels = metric_part.split("{", 1)
+            labeled = f'{name}{{instance="{instance_id}",{labels}'
+        else:
+            labeled = f'{metric_part}{{instance="{instance_id}"}}'
+        out.append(f"{labeled} {val_part}")
+    return "\n".join(out)
+
+
+class InstanceManager:
+    """Registry managing 1..N isolated NetWorker instances with background self-health monitoring."""
+
+    def __init__(
+        self,
+        data_dir: str | Path = ".",
+        self_check_interval_sec: float = 60.0,
+        max_run_duration_sec: float = 900.0,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.self_check_interval_sec = self_check_interval_sec
+        self.max_run_duration_sec = max_run_duration_sec
+        self._lock = threading.RLock()
+        self._instances: dict[str, InstanceContext] = {}
+        self.default_instance_id: str = ""
+        self._stop_event = threading.Event()
+        self._monitor_thread: threading.Thread | None = None
+
+    def register(self, ctx: InstanceContext, make_default: bool = False) -> InstanceContext:
+        with self._lock:
+            self._instances[ctx.instance_id] = ctx
+            if make_default or not self.default_instance_id:
+                self.default_instance_id = ctx.instance_id
+            return ctx
+
+    def get(self, instance_id: str | None = None) -> InstanceContext:
+        with self._lock:
+            key = instance_id or self.default_instance_id
+            if key not in self._instances:
+                raise KeyError(f"NetWorker instance '{key}' not found")
+            return self._instances[key]
+
+    def list_instances(self) -> list[InstanceContext]:
+        with self._lock:
+            return list(self._instances.values())
+
+    def remove(self, instance_id: str) -> None:
+        with self._lock:
+            if instance_id not in self._instances:
+                raise KeyError(f"NetWorker instance '{instance_id}' not found")
+            if len(self._instances) <= 1:
+                raise ValueError("Cannot delete the last remaining NetWorker instance.")
+            del self._instances[instance_id]
+            if self.default_instance_id == instance_id:
+                self.default_instance_id = next(iter(self._instances))
+
+    def create_instance(
+        self,
+        instance_id: str,
+        display_name: str,
+        mock: bool = True,
+        mock_scenario: str = "default",
+        networker_host: str = "localhost",
+        networker_backend: str = "auto",
+        data_domains: list[dict[str, Any]] | None = None,
+        db_path: str | None = None,
+        source_high_water_pct: float = 85.0,
+        target_eligible_max_pct: float = 70.0,
+        target_max_after_move_pct: float = 80.0,
+    ) -> InstanceContext:
+        iid = validate_instance_id(instance_id)
+        with self._lock:
+            if iid in self._instances:
+                raise ValueError(f"Instance '{iid}' already exists.")
+
+            resolved_db = db_path or str(self.data_dir / "instances" / iid / "smartworker.db")
+            cfg = SmartWorkerConfig(
+                db_path=resolved_db,
+                networker=NetWorkerConfig(
+                    backend="mock" if mock else networker_backend,
+                    host=networker_host,
+                ),
+            )
+            cfg.steering.source_high_water_pct = source_high_water_pct
+            cfg.steering.target_eligible_max_pct = target_eligible_max_pct
+            cfg.steering.target_max_after_move_pct = target_max_after_move_pct
+
+            for dd in data_domains or []:
+                node = DataDomainNodeConfig(
+                    name=dd["name"],
+                    host=dd.get("host", f"{dd['name']}.corp.local"),
+                    backend=dd.get("backend", "auto"),
+                    default_pool=dd.get("default_pool", ""),
+                )
+                cfg.data_domains.append(node)
+                if node.default_pool:
+                    cfg.steering.pool_map_by_dd[node.name] = node.default_pool
+
+            ctx = InstanceContext(
+                instance_id=iid,
+                display_name=display_name or iid,
+                base_config=cfg,
+                default_mock=mock,
+                mock_scenario=mock_scenario,
+                max_run_duration_sec=self.max_run_duration_sec,
+            )
+            self.register(ctx)
+            ctx.perform_self_check()
+            self._persist_dynamic_registry()
+            return ctx
+
+    def load_instances_dir(self, instances_dir: str | Path) -> int:
+        """Load one NetWorker instance per `.toml` file found in `instances_dir`."""
+        d = Path(instances_dir)
+        if not d.exists() or not d.is_dir():
+            return 0
+        count = 0
+        for toml_file in sorted(d.glob("*.toml")):
+            iid = validate_instance_id(toml_file.stem)
+            cfg = load_config(toml_file)
+            # Ensure isolated DB path per instance if config used default relative filename
+            if cfg.db_path == "smartworker.db":
+                cfg.db_path = str(self.data_dir / "instances" / iid / "smartworker.db")
+            use_mock = cfg.networker.backend.lower() == "mock"
+            ctx = InstanceContext(
+                instance_id=iid,
+                display_name=iid,
+                base_config=cfg,
+                default_mock=use_mock,
+                config_path=str(toml_file),
+                max_run_duration_sec=self.max_run_duration_sec,
+            )
+            self.register(ctx)
+            count += 1
+        return count
+
+    def _registry_file(self) -> Path | None:
+        if str(self.data_dir) == ":memory:":
+            return None
+        return self.data_dir / "instances_registry.json"
+
+    def _persist_dynamic_registry(self) -> None:
+        reg_path = self._registry_file()
+        if reg_path is None:
+            return
+        try:
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            entries = [
+                {
+                    "instance_id": c.instance_id,
+                    "display_name": c.display_name,
+                    "db_path": c.base_config.db_path,
+                    "default_mock": c.default_mock,
+                    "mock_scenario": c.mock_env.scenario if c.default_mock else "default",
+                    "networker_host": c.base_config.networker.host,
+                    "networker_backend": c.base_config.networker.backend,
+                    "config_path": c.config_path,
+                }
+                for c in self.list_instances()
+            ]
+            reg_path.write_text(json.dumps({"instances": entries}, indent=2), encoding="utf-8")
+        except OSError as exc:
+            log.warning("Could not persist instances_registry.json: %s", exc)
+
+    def start_background_monitor(self) -> None:
+        for ctx in self.list_instances():
+            ctx.perform_self_check()
+        if self.self_check_interval_sec <= 0:
+            return
+        self._stop_event.clear()
+
+        def _loop() -> None:
+            while not self._stop_event.wait(self.self_check_interval_sec):
+                for ctx in self.list_instances():
+                    try:
+                        ctx.perform_self_check()
+                    except Exception as exc:
+                        log.error("[%s] Background self-healthcheck error: %s", ctx.instance_id, exc)
+
+        self._monitor_thread = threading.Thread(
+            target=_loop, name="smartworker-fleet-self-health", daemon=True
+        )
+        self._monitor_thread.start()
+
+    def stop_background_monitor(self) -> None:
+        self._stop_event.set()
+        if self._monitor_thread is not None:
+            self._monitor_thread.join(timeout=2.0)
+
+    def fleet_health(self) -> tuple[int, dict[str, Any]]:
+        """Aggregate health across all managed NetWorker instances (HTTP 503 if any is unhealthy)."""
+        per_instance: dict[str, Any] = {}
+        any_unhealthy = False
+        any_degraded = False
+        any_recovered = False
+        total_recoveries = 0
+
+        for ctx in self.list_instances():
+            sc = ctx.perform_self_check()
+            per_instance[ctx.instance_id] = sc
+            total_recoveries += ctx.metrics.db_recoveries_total
+            if sc["status"] == "unhealthy":
+                any_unhealthy = True
+            elif sc["status"] == "degraded":
+                any_degraded = True
+            elif sc["status"] == "recovered":
+                any_recovered = True
+
+        default_ctx = self.get()
+        default_sc = per_instance[default_ctx.instance_id]
+        if any_unhealthy:
+            overall = "unhealthy"
+            code = 503
+        elif any_degraded:
+            overall = "degraded"
+            code = 200
+        elif any_recovered:
+            overall = "recovered"
+            code = 200
+        else:
+            overall = "healthy"
+            code = 200
+
+        return code, {
+            "status": overall,
+            "version": __version__,
+            "default_instance": default_ctx.instance_id,
+            "instance_count": len(per_instance),
+            # Backwards-compatible top-level keys mirrored from default instance
+            "db_path": default_ctx.base_config.db_path,
+            "default_mock": default_ctx.default_mock,
+            "config_loaded": bool(default_ctx.config_path),
+            "sqlite_ok": all(v["sqlite_ok"] for v in per_instance.values()),
+            "run_hung": any(v["run_hung"] for v in per_instance.values()),
+            "db_recoveries_total": total_recoveries,
+            "issues": [issue for v in per_instance.values() for issue in v.get("issues", [])],
+            "checked_at": default_sc["checked_at"],
+            "instances": per_instance,
+        }
+
+    def render_fleet_prometheus(self) -> str:
+        """Render Prometheus metrics across all instances (labeled with `instance=...`) + default compat."""
+        instances = self.list_instances()
+        if len(instances) == 1:
+            # Single-instance mode: keep clean unlabeled metrics AND add labeled instance info gauge
+            single = instances[0]
+            base = single.metrics.render_prometheus()
+            extra = (
+                "# HELP smartworker_managed_instances Total isolated NetWorker instances managed.\n"
+                "# TYPE smartworker_managed_instances gauge\n"
+                "smartworker_managed_instances 1\n"
+                f'smartworker_instance_up{{instance="{single.instance_id}"}} '
+                f"{1 if single.metrics.sqlite_integrity_ok else 0}\n"
+            )
+            return base + extra
+
+        # Multi-instance fleet mode: label EVERY metric with instance="<id>"
+        chunks: list[str] = [
+            "# HELP smartworker_managed_instances Total isolated NetWorker instances managed.",
+            "# TYPE smartworker_managed_instances gauge",
+            f"smartworker_managed_instances {len(instances)}",
+        ]
+        for ctx in instances:
+            raw = ctx.metrics.render_prometheus()
+            chunks.append(f"# --- Instance: {ctx.instance_id} ({ctx.display_name}) ---")
+            chunks.append(_inject_instance_label(raw, ctx.instance_id))
+        return "\n".join(chunks) + "\n"

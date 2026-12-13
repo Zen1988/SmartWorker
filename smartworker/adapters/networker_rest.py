@@ -14,9 +14,11 @@ from typing import Any
 from smartworker.adapters.base import AdapterError, NetWorkerAdapter
 from smartworker.config import NetWorkerConfig
 from smartworker.models import (
+    ActiveJob,
     CloudTierCandidate,
     FailedJob,
     FileIndexEntry,
+    NetWorkerDevice,
     SavesetRecord,
     StaleSaveset,
     WorkflowTree,
@@ -110,6 +112,51 @@ class NetWorkerRestAdapter(NetWorkerAdapter):
         payload = self._request("GET", "/jobs?q=jobState:ACTIVE")
         jobs = payload.get("jobs", [])
         return len(jobs)
+
+    def list_active_jobs(self) -> list[ActiveJob]:
+        payload = self._request("GET", "/jobs?q=jobState:ACTIVE")
+        results: list[ActiveJob] = []
+        for item in payload.get("jobs", []):
+            results.append(
+                ActiveJob(
+                    job_id=str(item.get("id", "")),
+                    policy_name=str(item.get("policyName", "")),
+                    workflow_name=str(item.get("workflowName", "")),
+                    action_name=str(item.get("actionName", "")),
+                    client=str(item.get("clientHostname", item.get("name", ""))),
+                    started_at=_parse_nw_time(item.get("startTime")),
+                    state=str(item.get("jobState", "ACTIVE")).upper(),
+                    device_name=str(item.get("deviceName", "")),
+                    target_dd="",
+                    pid=int(item["processId"]) if item.get("processId") else None,
+                )
+            )
+        return results
+
+    def list_devices(self) -> list[NetWorkerDevice]:
+        payload = self._request("GET", "/devices")
+        devices: list[NetWorkerDevice] = []
+        for dev in payload.get("devices", []):
+            access = str(dev.get("deviceAccessInformation", ""))
+            dd_name = _extract_dd_host_from_device_path(access)
+            pools = dev.get("pools") or ([dev["pool"]] if dev.get("pool") else [])
+            pool_name = str(pools[0]) if pools else ""
+            enabled_val = str(dev.get("enabled", "Yes")).lower()
+            ro_val = str(dev.get("readOnly", "No")).lower()
+            devices.append(
+                NetWorkerDevice(
+                    name=str(dev.get("name", "")),
+                    pool_name=pool_name,
+                    target_dd=dd_name,
+                    access_info=access,
+                    enabled=enabled_val in ("yes", "true", "enabled"),
+                    read_only=ro_val in ("yes", "true") or enabled_val == "read-only",
+                    service_mode=enabled_val == "service",
+                    active_sessions=int(dev.get("activeSessions", 0) or 0),
+                    volume_name=str(dev.get("volumeName", "")),
+                )
+            )
+        return devices
 
     def list_failed_jobs(self, since: datetime) -> list[FailedJob]:
         payload = self._request("GET", "/jobs?q=completionStatus:Failed")

@@ -25,9 +25,15 @@
       "description": "OS/DB/vCenter logon or permission denied - NEVER RETRY"
     },
     {
+      "rule_id": "CAP_DD_READONLY",
+      "category": "capacity_full",
+      "pattern": "(read[- ]only\\s*(mode|device|volume|file\\s*system|filesystem)?|marked\\s+read[- ]only|device\\s+is\\s+not\\s+writable|cannot\\s+write\\s+to\\s+read[- ]only)",
+      "description": "Target Data Domain or DD Boost device marked read-only - escalate for incident check instead of retrying"
+    },
+    {
       "rule_id": "CAP_DD_FULL",
       "category": "capacity_full",
-      "pattern": "(no\\s+space\\s+left\\s+on\\s+device|filesystem\\s+is\\s+full|dd\\s+boost.*quota\\s+exceeded|waiting\\s+for\\s+1\\s+writable\\s+volume)",
+      "pattern": "(no\\s+space\\s+left\\s+on\\s+device|filesystem\\s+is\\s+full|dd\\s+boost.*quota\\s+exceeded|waiting\\s+for\\s+1\\s+writable\\s+volume|no\\s+writable\\s+volume)",
       "description": "Destination DD full or no writable volume - steer first instead of blind retry"
     },
     {

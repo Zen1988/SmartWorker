@@ -11,10 +11,12 @@ from datetime import datetime, timedelta, timezone
 
 from smartworker.adapters.base import DataDomainAdapter, NetWorkerAdapter
 from smartworker.models import (
+    ActiveJob,
     CloudTierCandidate,
     DataDomainStatus,
     FailedJob,
     FileIndexEntry,
+    NetWorkerDevice,
     SavesetRecord,
     StaleSaveset,
     WorkflowTree,
@@ -24,11 +26,49 @@ GIB = 1024 ** 3
 
 
 class MockEnvironment:
-    """Shared mutable simulated NetWorker + 2x Data Domain world."""
+    """Shared mutable simulated NetWorker + 2x Data Domain world.
 
-    def __init__(self, now: datetime | None = None) -> None:
+    Supported scenarios:
+      - 'default': 3-tier capacity pressure (DD01 88.5%, DD02 68.0%), growth spikes, transient + cred failures.
+      - 'readonly_storm': Storage full (DD01 98.2% read-only) -> stuck/zombie NetWorker jobs ->
+                          DD Boost devices marked read-only -> cascading backup failures ->
+                          triggers SUGGEST_RESTART_NETWORKER_SERVICE advisory.
+    """
+
+    def __init__(self, now: datetime | None = None, scenario: str = "default") -> None:
         self.now = now or datetime.now(timezone.utc)
+        self.scenario = scenario
         self.active_jobs = 0
+        self.active_job_records: list[ActiveJob] = []
+        self.devices: list[NetWorkerDevice] = [
+            NetWorkerDevice(
+                name="dd01_dev1",
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                access_info="dd01.corp.local:/nw/dd01_pool",
+                enabled=True,
+                read_only=False,
+                volume_name="DD01_Backup_Pool.001",
+            ),
+            NetWorkerDevice(
+                name="dd01_dev2",
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                access_info="dd01.corp.local:/nw/dd01_pool2",
+                enabled=True,
+                read_only=False,
+                volume_name="DD01_Backup_Pool.002",
+            ),
+            NetWorkerDevice(
+                name="dd02_dev1",
+                pool_name="DD02_Backup_Pool",
+                target_dd="dd02",
+                access_info="dd02.corp.local:/nw/dd02_pool",
+                enabled=True,
+                read_only=False,
+                volume_name="DD02_Backup_Pool.001",
+            ),
+        ]
 
         # DD01 is at 88.5% (1,500 GiB cleanable -> 87.0% effective) with Cloud Tier attached
         # DD02 is at 68.0% (<= 70% eligible target, ceiling 80%!)
@@ -363,6 +403,98 @@ class MockEnvironment:
             ),
         ]
 
+        if scenario == "readonly_storm":
+            self._apply_readonly_storm_scenario()
+
+    def _apply_readonly_storm_scenario(self) -> None:
+        """Simulate: DD01 hits 98.2% -> zombie jobs stuck -> DD/devices marked read-only -> failure storm."""
+        self.data_domains["dd01"].used_gib = 98_200.0
+        self.data_domains["dd01"].cleanable_gib = 3_200.0
+        self.data_domains["dd01"].status = "read_only"
+
+        for dev in self.devices:
+            if dev.target_dd == "dd01":
+                dev.read_only = True
+                dev.active_sessions = 1
+
+        self.active_job_records = [
+            ActiveJob(
+                job_id="job-zombie-701",
+                policy_name="Prod_DB",
+                workflow_name="wf_erp_oracle",
+                action_name="backup",
+                client="erp-db-01.corp.local",
+                started_at=self.now - timedelta(hours=19),
+                state="ZOMBIE",
+                device_name="dd01_dev1",
+                target_dd="dd01",
+                pid=48219,
+            ),
+            ActiveJob(
+                job_id="job-zombie-702",
+                policy_name="Prod_VM",
+                workflow_name="wf_vm_branch",
+                action_name="backup",
+                client="vcenter01.corp.local",
+                started_at=self.now - timedelta(hours=16),
+                state="ACTIVE",
+                device_name="dd01_dev2",
+                target_dd="dd01",
+                pid=48304,
+            ),
+        ]
+        self.active_jobs = len(self.active_job_records)
+
+        # Cascade of backup failures caused by DD01 marked read-only / no writable volume
+        self.failed_jobs.extend(
+            [
+                FailedJob(
+                    job_id="job-ro-9101",
+                    policy_name="Prod_Web",
+                    workflow_name="wf_web_tier",
+                    action_name="backup",
+                    client="web-01.corp.local",
+                    failed_at=self.now - timedelta(hours=5),
+                    exit_code=1,
+                    error_message="Cannot write to read-only device dd01_dev1 (volume DD01_Backup_Pool.001 marked read-only)",
+                    target_dd="dd01",
+                ),
+                FailedJob(
+                    job_id="job-ro-9102",
+                    policy_name="Prod_FS",
+                    workflow_name="wf_app_files",
+                    action_name="backup",
+                    client="app01.corp.local",
+                    failed_at=self.now - timedelta(hours=4),
+                    exit_code=1,
+                    error_message="Waiting for 1 writable volume to backup pool 'DD01_Backup_Pool' (device is in read-only mode)",
+                    target_dd="dd01",
+                ),
+                FailedJob(
+                    job_id="job-ro-9103",
+                    policy_name="Prod_CCR",
+                    workflow_name="wf_core_ccr",
+                    action_name="backup",
+                    client="core-pay-01.corp.local",
+                    failed_at=self.now - timedelta(hours=3),
+                    exit_code=1,
+                    error_message="No space left on device; DD filesystem is in read-only mode",
+                    target_dd="dd01",
+                ),
+                FailedJob(
+                    job_id="job-ro-9104",
+                    policy_name="Prod_VM",
+                    workflow_name="wf_vm_branch",
+                    action_name="backup",
+                    client="vm-fin-04",
+                    failed_at=self.now - timedelta(hours=2),
+                    exit_code=1,
+                    error_message="No writable volume available on DD01_Backup_Pool; device dd01_dev2 marked read-only",
+                    target_dd="dd01",
+                ),
+            ]
+        )
+
 
 class MockNetWorkerAdapter(NetWorkerAdapter):
     """NetWorker adapter backed by `MockEnvironment`."""
@@ -378,7 +510,15 @@ class MockNetWorkerAdapter(NetWorkerAdapter):
         self.staged_to_cloud: list[tuple[str, str]] = []
 
     def count_active_jobs(self) -> int:
+        if self.env.active_job_records:
+            return len(self.env.active_job_records)
         return self.env.active_jobs
+
+    def list_active_jobs(self) -> list[ActiveJob]:
+        return list(self.env.active_job_records)
+
+    def list_devices(self) -> list[NetWorkerDevice]:
+        return list(self.env.devices)
 
     def list_failed_jobs(self, since: datetime) -> list[FailedJob]:
         return [j for j in self.env.failed_jobs if j.failed_at >= since]

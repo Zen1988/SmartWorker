@@ -31,6 +31,18 @@ Zero external Python runtime dependencies (pure Python 3.11+ stdlib + SQLite) so
    * **Tier 1 — Stale / Expired / Aborted Cleanup & DD Cleaning:** Scans NetWorker for expired/recyclable, aborted, incomplete, and suspect savesets (`mminfo`), enforces a safety grace period (48h) and unexpired-retention guard, purges stale garbage (`nsrmm -y -d -S`), runs `nsrim -X`, and triggers Data Domain `filesys clean start` when cleanable space crosses threshold.
    * **Tier 2 — Oldest-First Cloud Tier Offload:** If Active Tier effective usage is still high (`>= 82%`), selects the **oldest eligible Active Tier objects** (`age >= 14 days` so recent restores remain fast on Active Tier) without exceeding the Cloud Tier ceiling (`85%`), triggering DD native `data-movement start` or NetWorker `nsrstage` to a Cloud Tier pool.
    * **Tier 3 — Cross-DD Workflow Steering:** Only if Active Tier effective usage is *still* `>= 85%` after Tier 1 + Tier 2 relief (and a healthy Target DD is `<= 70%`), simulates cold-start dedup impact per workflow tree, skips "elephant" jobs exceeding Target DD ceiling (`80%`), skips Clone/CCR conflicts and unresolved growth-spike bloat, and records every `SELECTED` / `SKIP_*` calculation in SQLite.
+6. **Self-Observability, Hang Watchdog & SQLite Corruption Auto-Recovery**
+   * **SQLite Integrity & Self-Healing:** Periodically checks `PRAGMA integrity_check` (and before runs). If corruption is detected, SmartWorker quarantines the corrupt DB + WAL/SHM sidecars (`*.corrupt.<timestamp>`), reinitializes a clean SQLite schema, and immediately executes a read-only **bootstrap resync** to re-pull live Data Domain snapshots, NetWorker workflows, and full-saveset baselines.
+   * **Hang Watchdog & Dead-Man Switch:** Tracks in-flight run duration (`max_run_duration_sec`), consecutive failures, disk free space on the DB volume, and time since last successful run. `/healthz` automatically returns **HTTP 503** if a run hangs or SQLite is unrecoverable so Docker/Kubernetes restarts the container.
+   * **Prometheus `/metrics` & JSON `/api/v1/metrics`:** Exposes `smartworker_up`, `smartworker_sqlite_integrity_ok`, `smartworker_db_recoveries_total`, `smartworker_run_hung`, `smartworker_runs_total`, `smartworker_stale_purged_total`, `smartworker_cloud_offloaded_total`, `smartworker_workflows_steered_total`, `smartworker_retries_total`, and per-DD usage gauges.
+7. **Read-Only DD & Stuck/Zombie Job Incident Correlation**
+   * Inspects NetWorker DD Boost device states (`read_only`, `service_mode`), Data Domain filesystem status (`read_only`), active job durations (`stuck_job_hours`), and read-only/capacity failure storms.
+   * Stuck/zombie jobs never blind SmartWorker's quiet-window check; transient retries onto a read-only DD are automatically held (`BLOCK_DD_READONLY`).
+   * Surfaces a `CRITICAL` **Incident Advisory** (`SUGGEST_RESTART_NETWORKER_SERVICE`) with a tailored step-by-step runbook (freeing DD space first if `>= 95%`, restarting NetWorker services to clear zombie `nsrmmd`/`nsrjobd` locks, and returning DD Boost devices to Read-Write), plus Prometheus gauge `smartworker_networker_restart_suggested`.
+8. **Multi-Tenant NetWorker Support (Isolated Per-Instance DBs, Configs & Metrics)**
+   * Manage multiple independent NetWorker servers (e.g., separated by Dell licensing, region, or BU) from one container/UI.
+   * Each instance owns its own isolated SQLite database (`/data/instances/<instance_id>/smartworker.db`), its own TOML config (`/config/instances/<instance_id>.toml`), its own watchdog & corruption auto-recovery, and `instance="<id>"`-labeled Prometheus metrics.
+   * Register new instances live via `POST /api/v1/instances` or the Web UI **+ Add Instance** modal, and execute fleet-wide runs via `POST /api/v1/runs/all`.
 
 ---
 
@@ -49,7 +61,42 @@ Export structured JSON:
 python3 -m smartworker run --mock --dry-run --json
 ```
 
-### 2. Configure for a Real NetWorker + Data Domain Environment
+### 2. Run the Web UI & REST API Server (Local or Container)
+
+Start the Web UI + FastAPI REST server locally:
+
+```bash
+pip install -e ".[server]"
+python3 -m smartworker serve --mock --port 8080
+# Web UI:      http://localhost:8080/
+# OpenAPI/Doc: http://localhost:8080/docs
+# Health:      http://localhost:8080/healthz
+```
+
+Or run in Docker (`Dockerfile` + `docker-compose.yml` included):
+
+```bash
+docker compose up --build -d
+```
+
+**REST API Examples:**
+
+```bash
+# Deterministic dry-run with custom threshold overrides
+curl -s -X POST http://localhost:8080/api/v1/runs \
+  -H "Content-Type: application/json" \
+  -d '{"apply": false, "mock": true, "overrides": {"source_high_water_pct": 85, "target_max_after_move_pct": 80}}' | jq
+
+# Trigger live apply run (e.g. from cron / Jenkins / Kubernetes CronJob)
+curl -s -X POST http://localhost:8080/api/v1/runs \
+  -H "Content-Type: application/json" \
+  -d '{"apply": true, "force": false}' | jq
+
+# Inspect SQLite state, tracked workflows, pending reclaims, and recent runs
+curl -s http://localhost:8080/api/v1/state | jq
+```
+
+### 3. Configure for a Real NetWorker + Data Domain Environment
 
 ```bash
 python3 -m smartworker init-config -o smartworker.toml
@@ -68,7 +115,7 @@ python3 -m smartworker run -c smartworker.toml --apply
 python3 -m smartworker status --db smartworker.db
 ```
 
-### 3. Run Unit & End-to-End Tests
+### 4. Run Unit & End-to-End Tests
 
 ```bash
 python3 -m unittest discover -s tests -v

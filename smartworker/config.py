@@ -46,11 +46,17 @@ DEFAULT_RETRY_RULES: list[RetryRule] = [
         r"(logon\s+failure|login\s+failed\s+for\s+user|access\s+is\s+denied|permission\s+denied)",
         "OS/DB/vCenter logon or permission denied",
     ),
-    # 2. Capacity / Media Full -> DO NOT BLIND RETRY
+    # 2. Capacity / Media Full / Read-Only -> DO NOT BLIND RETRY
+    RetryRule(
+        "CAP_DD_READONLY",
+        "capacity_full",
+        r"(read[- ]only\s*(mode|device|volume|file\s*system|filesystem)?|marked\s+read[- ]only|device\s+is\s+not\s+writable|cannot\s+write\s+to\s+read[- ]only)",
+        "Target Data Domain or DD Boost device marked read-only",
+    ),
     RetryRule(
         "CAP_DD_FULL",
         "capacity_full",
-        r"(no\s+space\s+left\s+on\s+device|filesystem\s+is\s+full|dd\s+boost.*quota\s+exceeded|waiting\s+for\s+1\s+writable\s+volume)",
+        r"(no\s+space\s+left\s+on\s+device|filesystem\s+is\s+full|dd\s+boost.*quota\s+exceeded|waiting\s+for\s+1\s+writable\s+volume|no\s+writable\s+volume)",
         "Target Data Domain full or no writable media",
     ),
     # 3. Configuration / Missing Target -> DO NOT RETRY
@@ -173,6 +179,14 @@ class CloudTierConfig:
 
 
 @dataclass(slots=True)
+class IncidentConfig:
+    enabled: bool = True
+    stuck_job_hours: float = 12.0
+    failure_storm_threshold: int = 3
+    dd_critical_full_pct: float = 95.0
+
+
+@dataclass(slots=True)
 class SmartWorkerConfig:
     db_path: str = "smartworker.db"
     require_quiet_window: bool = True
@@ -183,6 +197,7 @@ class SmartWorkerConfig:
     retry: RetryConfig = field(default_factory=RetryConfig)
     cleanup: CleanupConfig = field(default_factory=CleanupConfig)
     cloud_tier: CloudTierConfig = field(default_factory=CloudTierConfig)
+    incidents: IncidentConfig = field(default_factory=IncidentConfig)
     retry_rules: list[RetryRule] = field(default_factory=lambda: list(DEFAULT_RETRY_RULES))
 
     def resolve_password(self, env_var: str) -> str:
@@ -309,6 +324,14 @@ def load_config(path: str | Path | None = None) -> SmartWorkerConfig:
         cloud_pool_map_by_dd=dict(cloud_raw.get("cloud_pool_map_by_dd", {})),
     )
 
+    inc_raw = data.get("incidents", {})
+    inc_cfg = IncidentConfig(
+        enabled=bool(inc_raw.get("enabled", True)),
+        stuck_job_hours=float(inc_raw.get("stuck_job_hours", 12.0)),
+        failure_storm_threshold=int(inc_raw.get("failure_storm_threshold", 3)),
+        dd_critical_full_pct=float(inc_raw.get("dd_critical_full_pct", 95.0)),
+    )
+
     rules = list(DEFAULT_RETRY_RULES)
     if retry_cfg.rules_file:
         rules_path = Path(retry_cfg.rules_file)
@@ -326,5 +349,6 @@ def load_config(path: str | Path | None = None) -> SmartWorkerConfig:
         retry=retry_cfg,
         cleanup=cleanup_cfg,
         cloud_tier=cloud_cfg,
+        incidents=inc_cfg,
         retry_rules=rules,
     )

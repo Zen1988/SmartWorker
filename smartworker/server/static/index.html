@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SmartWorker — NetWorker &amp; Data Domain Operations Console</title>
+  <meta name="description" content="Deterministic NetWorker &amp; Data Domain 3-tier capacity relief, smart auto-retry, growth anomaly drill-down, and containerized REST API console." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='700' font-size='14' fill='%23ffffff'%3ESW%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">SW</div>
+        <div>
+          <h1>SmartWorker</h1>
+          <div class="brand-sub">NetWorker &amp; Data Domain Deterministic Operations Console</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div id="health-chip" class="health-chip">
+          <span id="health-dot" class="health-dot"></span>
+          <span id="health-label">Connecting...</span>
+        </div>
+        <button id="btn-reset-mock" class="btn btn-secondary btn-sm" type="button" title="Reset in-memory mock simulator state">
+          Reset Mock
+        </button>
+        <a id="link-metrics" class="btn btn-secondary btn-sm" href="/metrics" target="_blank" rel="noopener">
+          Prometheus /metrics
+        </a>
+        <a id="link-swagger" class="btn btn-secondary btn-sm" href="/docs" target="_blank" rel="noopener">
+          OpenAPI /docs
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- Multi-Tenant NetWorker Instance Switcher -->
+    <section class="instance-bar" aria-label="Managed NetWorker instances">
+      <div id="instance-tabs" class="instance-tabs"></div>
+      <div class="instance-actions">
+        <button id="btn-run-all" class="btn btn-secondary btn-sm" type="button" title="Run dry-run across every registered NetWorker instance">
+          Run All Instances
+        </button>
+        <button id="btn-add-instance-open" class="btn btn-primary btn-sm" type="button">
+          + Add Instance
+        </button>
+      </div>
+    </section>
+
+    <!-- Deterministic Simulation & Execution Controls -->
+    <section class="control-panel" aria-label="Simulation and execution controls">
+      <div class="control-row">
+        <div class="control-group">
+          <div class="field">
+            <label for="select-backend-mode">Target Environment</label>
+            <select id="select-backend-mode" style="width:230px;">
+              <option value="mock">Mock: Capacity Pressure</option>
+              <option value="mock_readonly_storm">Mock: DD Read-Only + Zombie Storm</option>
+              <option value="live">Configured Server (TOML)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="input-source-high">Source Trigger %</label>
+            <input id="input-source-high" type="number" min="10" max="99" step="0.5" value="85" />
+          </div>
+          <div class="field">
+            <label for="input-target-elig">Target Eligible %</label>
+            <input id="input-target-elig" type="number" min="10" max="95" step="0.5" value="70" />
+          </div>
+          <div class="field">
+            <label for="input-target-max">Target Ceiling %</label>
+            <input id="input-target-max" type="number" min="10" max="98" step="0.5" value="80" />
+          </div>
+          <div class="field">
+            <label for="input-cloud-age">Cloud Min Age (d)</label>
+            <input id="input-cloud-age" type="number" min="1" max="365" step="1" value="14" />
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="btn-dry-run" class="btn btn-primary" type="button">
+            Run Dry-Run Simulation
+          </button>
+          <button id="btn-apply-open" class="btn btn-danger" type="button">
+            Apply Plan
+          </button>
+        </div>
+      </div>
+
+      <div class="run-meta-bar">
+        <div id="run-meta-left" class="mono">No run executed yet.</div>
+        <div id="run-kpis" class="summary-kpis"></div>
+      </div>
+    </section>
+
+    <!-- Critical / Warning Incident Advisories (e.g., Suggest Restart NetWorker Service) -->
+    <section id="incident-stack" class="incident-stack" aria-label="Incident advisories"></section>
+
+    <!-- Data Domain Before -> Projected After Cards -->
+    <section id="dd-grid" class="dd-grid" aria-label="Data Domain capacity projections"></section>
+
+    <!-- Main Tabbed Workspace -->
+    <section class="tabs-container" aria-label="Detailed analysis and operations">
+      <nav class="tab-nav" role="tablist">
+        <button class="tab-btn active" role="tab" data-tab="tab-relief" id="tab-btn-relief">
+          3-Tier Relief Plan <span id="count-relief" class="tab-count">0</span>
+        </button>
+        <button class="tab-btn" role="tab" data-tab="tab-retry" id="tab-btn-retry">
+          Auto-Retry &amp; Failures <span id="count-retry" class="tab-count">0</span>
+        </button>
+        <button class="tab-btn" role="tab" data-tab="tab-growth" id="tab-btn-growth">
+          Growth Anomalies <span id="count-growth" class="tab-count">0</span>
+        </button>
+        <button class="tab-btn" role="tab" data-tab="tab-state" id="tab-btn-state">
+          SQLite State &amp; History <span id="count-state" class="tab-count">0</span>
+        </button>
+        <button class="tab-btn" role="tab" data-tab="tab-self" id="tab-btn-self">
+          Self-Health &amp; Metrics <span id="badge-self-tab" class="tab-count">OK</span>
+        </button>
+        <button class="tab-btn" role="tab" data-tab="tab-api" id="tab-btn-api">
+          API &amp; Raw JSON
+        </button>
+      </nav>
+
+      <!-- Tab 1: 3-Tier Relief Plan -->
+      <div id="tab-relief" class="tab-panel active">
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Tier 1 — Stale / Expired / Aborted Cleanup &amp; DD Cleaning</h3>
+            <span>Purges stale savesets (&gt; grace period), runs nsrim -X, and triggers DD filesys clean</span>
+          </div>
+          <div id="tier1-content"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Tier 2 — Oldest-First Cloud Tier Offload</h3>
+            <span>Moves oldest Active Tier objects (&ge; min age) to Cloud Tier before touching workflows</span>
+          </div>
+          <div id="tier2-content"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Tier 3 — Cross-DD Workflow Steering</h3>
+            <span>Runs only if Active Tier remains &ge; Source Trigger % after Tier 1 &amp; Tier 2 relief</span>
+          </div>
+          <div id="tier3-content"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Auto-Retry -->
+      <div id="tab-retry" class="tab-panel">
+        <div class="tier-head">
+          <h3>Failed NetWorker Job Classification</h3>
+          <span>Credential &amp; auth failures are strictly blocked from retry to prevent account lockout</span>
+        </div>
+        <div id="retry-content"></div>
+      </div>
+
+      <!-- Tab 3: Growth Anomalies -->
+      <div id="tab-growth" class="tab-panel">
+        <div class="tier-head">
+          <h3>Full Backup Baseline Anomalies &amp; VM / CFI File Drill-Down</h3>
+          <span>Linear steady growth is ignored; step-jumps and dedup collapses trigger targeted drill-down</span>
+        </div>
+        <div id="growth-content"></div>
+      </div>
+
+      <!-- Tab 4: SQLite State & History -->
+      <div id="tab-state" class="tab-panel">
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Recent Runs (Click any row to inspect stored report)</h3>
+            <button id="btn-refresh-state" class="btn btn-secondary btn-sm" type="button">Refresh State</button>
+          </div>
+          <div id="state-runs"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Active Pending Reclaims (Retention &amp; DD Clean Lag Tracker)</h3>
+            <span>Subtracted from Source DD effective usage so SmartWorker never over-evacuates</span>
+          </div>
+          <div id="state-reclaims"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Tracked Workflows &amp; Admin Drift</h3>
+            <span>Synced against live NetWorker configuration on every run</span>
+          </div>
+          <div id="state-workflows"></div>
+        </div>
+      </div>
+
+      <!-- Tab 5: Self-Health, Watchdog & Prometheus Metrics -->
+      <div id="tab-self" class="tab-panel">
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>SmartWorker Self-Observability, Hang Watchdog &amp; SQLite Auto-Recovery</h3>
+            <div class="self-actions">
+              <button id="btn-self-check" class="btn btn-secondary btn-sm" type="button">Run Self-Healthcheck</button>
+              <button id="btn-reinit-db" class="btn btn-secondary btn-sm" type="button">Reinit DB &amp; Pull Live Data</button>
+              <button id="btn-sim-corrupt" class="btn btn-danger btn-sm" type="button" title="Mock mode only: corrupt SQLite file and watch automatic recovery">Simulate DB Corruption</button>
+            </div>
+          </div>
+          <div id="self-kpis" class="health-kpi-grid"></div>
+          <div id="self-details"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Work Counters (How Much Work SmartWorker Has Done)</h3>
+            <span>Cumulative executed actions + run totals exposed to Prometheus &amp; monitoring</span>
+          </div>
+          <div id="self-work-table"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Live Prometheus Exposition (<code class="mono">GET /metrics</code>)</h3>
+            <button id="btn-refresh-metrics" class="btn btn-secondary btn-sm" type="button">Refresh /metrics</button>
+          </div>
+          <pre id="prom-metrics" class="json-viewer">Loading metrics...</pre>
+        </div>
+      </div>
+
+      <!-- Tab 6: API & Raw JSON -->
+      <div id="tab-api" class="tab-panel">
+        <div class="tier-head">
+          <h3>Container REST API Endpoints</h3>
+          <span>Integrate with cron, Jenkins, Ansible, Prometheus, or Kubernetes CronJobs</span>
+        </div>
+        <div id="api-snippets" class="api-grid"></div>
+        <div class="tier-head">
+          <h3>Latest Run JSON Response</h3>
+          <button id="btn-copy-json" class="btn btn-secondary btn-sm" type="button">Copy JSON</button>
+        </div>
+        <pre id="raw-json" class="json-viewer">{}</pre>
+      </div>
+    </section>
+  </main>
+
+  <!-- Explicit Apply Confirmation Modal -->
+  <div id="apply-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="apply-modal-title">
+    <div class="modal">
+      <h3 id="apply-modal-title">Confirm Apply Execution</h3>
+      <p id="apply-modal-desc">
+        This will execute approved retries, stale purges, Cloud Tier data movement, and workflow steering moves against the selected environment.
+      </p>
+      <div class="modal-actions">
+        <button id="btn-apply-cancel" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="btn-apply-confirm" class="btn btn-danger" type="button">Execute Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add New NetWorker Instance Modal -->
+  <div id="add-instance-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="add-inst-title">
+    <div class="modal">
+      <h3 id="add-inst-title">Register Isolated NetWorker Instance</h3>
+      <p>Each NetWorker instance gets its own isolated SQLite database, thresholds, watchdog, and Prometheus labels.</p>
+      <div class="form-grid">
+        <div class="field">
+          <label for="new-inst-id">Instance ID</label>
+          <input id="new-inst-id" type="text" placeholder="nw-prod-eu" />
+        </div>
+        <div class="field">
+          <label for="new-inst-name">Display Name</label>
+          <input id="new-inst-name" type="text" placeholder="Prod EU NetWorker" />
+        </div>
+        <div class="field">
+          <label for="new-inst-host">NetWorker Host</label>
+          <input id="new-inst-host" type="text" value="nw-eu.corp.local" />
+        </div>
+        <div class="field">
+          <label for="new-inst-mode">Mode</label>
+          <select id="new-inst-mode">
+            <option value="mock_default">Mock: Capacity Pressure</option>
+            <option value="mock_readonly_storm">Mock: Read-Only + Zombie Storm</option>
+            <option value="live">Live Server (REST/CLI)</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-add-inst-cancel" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="btn-add-inst-save" class="btn btn-primary" type="button">Create Instance</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

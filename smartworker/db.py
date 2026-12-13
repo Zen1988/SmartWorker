@@ -14,6 +14,7 @@ from smartworker.models import (
     DataDomainStatus,
     DriftEvent,
     GrowthAnomaly,
+    IncidentAdvisory,
     MaintenanceAction,
     RetryDecision,
     SavesetRecord,
@@ -230,6 +231,23 @@ CREATE TABLE IF NOT EXISTS cloud_tier_decisions (
     execution_ok INTEGER,
     execution_message TEXT
 );
+
+CREATE TABLE IF NOT EXISTS incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    incident_code TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    recommended_action TEXT NOT NULL,
+    suggest_networker_restart INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    affected_dds_json TEXT NOT NULL,
+    readonly_devices_json TEXT NOT NULL,
+    stuck_job_ids_json TEXT NOT NULL,
+    cascade_failure_count INTEGER NOT NULL DEFAULT 0,
+    runbook_json TEXT NOT NULL
+);
 """
 
 
@@ -260,6 +278,10 @@ class StateStore:
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA_SQL)
+        # Safe additive migration for existing DBs
+        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(runs)").fetchall()}
+        if "report_json" not in cols:
+            self.conn.execute("ALTER TABLE runs ADD COLUMN report_json TEXT")
         self.conn.commit()
 
     def close(self) -> None:
@@ -280,16 +302,54 @@ class StateStore:
         completed_at: datetime,
         aborted_reason: str | None = None,
         summary: dict[str, Any] | None = None,
+        report: dict[str, Any] | None = None,
     ) -> None:
         self.conn.execute(
-            "UPDATE runs SET completed_at = ?, aborted_reason = ?, summary_json = ? WHERE run_id = ?",
-            (_iso(completed_at), aborted_reason, json.dumps(summary or {}), run_id),
+            "UPDATE runs SET completed_at = ?, aborted_reason = ?, summary_json = ?, report_json = ? WHERE run_id = ?",
+            (
+                _iso(completed_at),
+                aborted_reason,
+                json.dumps(summary or {}),
+                json.dumps(report) if report is not None else None,
+                run_id,
+            ),
         )
         self.conn.commit()
 
     def list_recent_runs(self, limit: int = 10) -> list[dict[str, Any]]:
         rows = self.conn.execute(
-            "SELECT * FROM runs ORDER BY started_at DESC LIMIT ?", (limit,)
+            "SELECT run_id, started_at, completed_at, mode, active_jobs_detected, aborted_reason, summary_json "
+            "FROM runs ORDER BY started_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            if item.get("summary_json"):
+                try:
+                    item["summary"] = json.loads(item["summary_json"])
+                except json.JSONDecodeError:
+                    item["summary"] = {}
+            else:
+                item["summary"] = {}
+            results.append(item)
+        return results
+
+    def get_run_report(self, run_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT report_json, run_id, started_at, completed_at, mode, aborted_reason, summary_json "
+            "FROM runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if not row:
+            return None
+        if row["report_json"]:
+            return json.loads(row["report_json"])
+        return dict(row)
+
+    def list_recent_drift_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM drift_events ORDER BY detected_at DESC LIMIT ?", (limit,)
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -795,3 +855,44 @@ class StateStore:
             ],
         )
         self.conn.commit()
+
+    def record_incidents(
+        self,
+        run_id: str,
+        detected_at: datetime,
+        incidents: list[IncidentAdvisory],
+    ) -> None:
+        self.conn.executemany(
+            """
+            INSERT INTO incidents
+                (run_id, detected_at, incident_code, severity, recommended_action,
+                 suggest_networker_restart, title, summary, affected_dds_json,
+                 readonly_devices_json, stuck_job_ids_json, cascade_failure_count, runbook_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    run_id,
+                    _iso(detected_at),
+                    inc.incident_code,
+                    inc.severity,
+                    inc.recommended_action,
+                    1 if inc.suggest_networker_restart else 0,
+                    inc.title,
+                    inc.summary,
+                    json.dumps(inc.affected_dds),
+                    json.dumps(inc.readonly_devices),
+                    json.dumps(inc.stuck_job_ids),
+                    inc.cascade_failure_count,
+                    json.dumps(inc.runbook_steps),
+                )
+                for inc in incidents
+            ],
+        )
+        self.conn.commit()
+
+    def list_recent_incidents(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM incidents ORDER BY detected_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]

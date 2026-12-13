@@ -1,0 +1,28 @@
+services:
+  smartworker:
+    build: .
+    image: smartworker:latest
+    container_name: smartworker
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # Boots 2 isolated mock NetWorker instances (nw-prod-1 & nw-prod-2) out of the box.
+      # Mount your per-instance .toml files into /config/instances and set SMARTWORKER_MOCK=false for live mode.
+      SMARTWORKER_MOCK: "true"
+      SMARTWORKER_MULTI_MOCK: "true"
+      SMARTWORKER_DATA_DIR: "/data"
+      SMARTWORKER_INSTANCES_DIR: "/config/instances"
+      # Per-instance credentials for live mode (passed via env or secrets):
+      # NW_DC1_PASSWORD: "${NW_DC1_PASSWORD}"
+      # NW_DC2_PASSWORD: "${NW_DC2_PASSWORD}"
+      # DD01_PASSWORD: "${DD01_PASSWORD}"
+      # DD02_PASSWORD: "${DD02_PASSWORD}"
+    volumes:
+      - smartworker_data:/data
+      # Uncomment to mount one .toml config per NetWorker instance:
+      # - ./instances:/config/instances:ro
+      # - ~/.ssh/id_ed25519:/home/smartworker/.ssh/id_ed25519:ro
+
+volumes:
+  smartworker_data:
