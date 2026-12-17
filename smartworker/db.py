@@ -18,6 +18,9 @@ from smartworker.models import (
     MaintenanceAction,
     RetryDecision,
     SavesetRecord,
+    ScheduleChangeResult,
+    ScheduleConflict,
+    ScheduleGap,
     SteeringCandidateEvaluation,
     WorkflowTree,
 )
@@ -247,6 +250,70 @@ CREATE TABLE IF NOT EXISTS incidents (
     stuck_job_ids_json TEXT NOT NULL,
     cascade_failure_count INTEGER NOT NULL DEFAULT 0,
     runbook_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedule_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    conflict_id TEXT NOT NULL,
+    conflict_type TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    client TEXT NOT NULL,
+    saveset_scope TEXT NOT NULL,
+    workflow_a TEXT NOT NULL,
+    workflow_b TEXT NOT NULL,
+    overlap_days_json TEXT NOT NULL,
+    overlap_window TEXT NOT NULL,
+    false_positive_jobs_json TEXT NOT NULL,
+    summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedule_gaps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    gap_id TEXT NOT NULL,
+    gap_type TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    client TEXT NOT NULL,
+    workflow_id TEXT NOT NULL,
+    current_retention_days INTEGER,
+    recommended_retention_days INTEGER,
+    guaranteed_full_copies INTEGER,
+    required_full_copies INTEGER NOT NULL DEFAULT 2,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    recommendation TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedule_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    applied_at TEXT NOT NULL,
+    change_id TEXT NOT NULL,
+    change_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    client TEXT NOT NULL,
+    executed INTEGER NOT NULL DEFAULT 0,
+    ok INTEGER NOT NULL DEFAULT 1,
+    summary TEXT NOT NULL,
+    actions_json TEXT NOT NULL,
+    updated_workflows_json TEXT NOT NULL,
+    disabled_workflows_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alert_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sent_at TEXT NOT NULL,
+    sent_date TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    recipients_json TEXT NOT NULL,
+    genuine_failures INTEGER NOT NULL DEFAULT 0,
+    suppressed_fp INTEGER NOT NULL DEFAULT 0,
+    sent INTEGER NOT NULL DEFAULT 0,
+    send_ok INTEGER,
+    message TEXT NOT NULL
 );
 """
 
@@ -894,5 +961,174 @@ class StateStore:
     def list_recent_incidents(self, limit: int = 20) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             "SELECT * FROM incidents ORDER BY detected_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- Schedule Audit Persistence ----
+
+    def record_schedule_audit(
+        self,
+        run_id: str,
+        detected_at: datetime,
+        conflicts: list[ScheduleConflict],
+        gaps: list[ScheduleGap],
+    ) -> None:
+        if conflicts:
+            self.conn.executemany(
+                """
+                INSERT INTO schedule_conflicts
+                    (run_id, detected_at, conflict_id, conflict_type, severity, client,
+                     saveset_scope, workflow_a, workflow_b, overlap_days_json, overlap_window,
+                     false_positive_jobs_json, summary)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        run_id,
+                        _iso(detected_at),
+                        c.conflict_id,
+                        c.conflict_type,
+                        c.severity,
+                        c.client,
+                        c.saveset_scope,
+                        c.workflow_a,
+                        c.workflow_b,
+                        json.dumps(c.overlap_days),
+                        c.overlap_window,
+                        json.dumps(c.false_positive_job_ids),
+                        c.summary,
+                    )
+                    for c in conflicts
+                ],
+            )
+        if gaps:
+            self.conn.executemany(
+                """
+                INSERT INTO schedule_gaps
+                    (run_id, detected_at, gap_id, gap_type, severity, client, workflow_id,
+                     current_retention_days, recommended_retention_days, guaranteed_full_copies,
+                     required_full_copies, title, summary, recommendation)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        run_id,
+                        _iso(detected_at),
+                        g.gap_id,
+                        g.gap_type,
+                        g.severity,
+                        g.client,
+                        g.workflow_id,
+                        g.current_retention_days,
+                        g.recommended_retention_days,
+                        g.guaranteed_full_copies,
+                        g.required_full_copies,
+                        g.title,
+                        g.summary,
+                        g.recommendation,
+                    )
+                    for g in gaps
+                ],
+            )
+        self.conn.commit()
+
+    def list_recent_schedule_conflicts(self, limit: int = 30) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM schedule_conflicts ORDER BY detected_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_recent_schedule_gaps(self, limit: int = 30) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM schedule_gaps ORDER BY detected_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_schedule_changes(
+        self,
+        applied_at: datetime,
+        changes: list[ScheduleChangeResult],
+    ) -> None:
+        if not changes:
+            return
+        self.conn.executemany(
+            """
+            INSERT INTO schedule_changes
+                (applied_at, change_id, change_type, target_id, client, executed, ok,
+                 summary, actions_json, updated_workflows_json, disabled_workflows_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    _iso(applied_at),
+                    c.change_id,
+                    c.change_type,
+                    c.target_id,
+                    c.client,
+                    1 if c.executed else 0,
+                    1 if c.ok else 0,
+                    c.summary,
+                    json.dumps(c.actions_taken),
+                    json.dumps(c.updated_workflows),
+                    json.dumps(c.disabled_workflows),
+                )
+                for c in changes
+            ],
+        )
+        self.conn.commit()
+
+    def list_recent_schedule_changes(self, limit: int = 30) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM schedule_changes ORDER BY applied_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- Email Alert History (Daily-Once Deduplication) ----
+
+    def was_alert_sent_on_date(self, date_yyyy_mm_dd: str) -> bool:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM alert_history WHERE sent_date = ? AND sent = 1 AND send_ok = 1",
+            (date_yyyy_mm_dd,),
+        ).fetchone()
+        return bool(row and int(row["cnt"]) > 0)
+
+    def record_alert_history(
+        self,
+        sent_at: datetime,
+        run_id: str,
+        subject: str,
+        recipients: list[str],
+        genuine_failures: int,
+        suppressed_fp: int,
+        sent: bool,
+        send_ok: bool | None,
+        message: str,
+    ) -> None:
+        dt = sent_at if sent_at.tzinfo else sent_at.replace(tzinfo=timezone.utc)
+        self.conn.execute(
+            """
+            INSERT INTO alert_history
+                (sent_at, sent_date, run_id, subject, recipients_json,
+                 genuine_failures, suppressed_fp, sent, send_ok, message)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                dt.isoformat(),
+                dt.strftime("%Y-%m-%d"),
+                run_id,
+                subject,
+                json.dumps(recipients),
+                genuine_failures,
+                suppressed_fp,
+                1 if sent else 0,
+                None if send_ok is None else (1 if send_ok else 0),
+                message,
+            ),
+        )
+        self.conn.commit()
+
+    def list_recent_alerts(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM alert_history ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
         return [dict(r) for r in rows]

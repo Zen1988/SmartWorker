@@ -43,6 +43,21 @@ Zero external Python runtime dependencies (pure Python 3.11+ stdlib + SQLite) so
    * Manage multiple independent NetWorker servers (e.g., separated by Dell licensing, region, or BU) from one container/UI.
    * Each instance owns its own isolated SQLite database (`/data/instances/<instance_id>/smartworker.db`), its own TOML config (`/config/instances/<instance_id>.toml`), its own watchdog & corruption auto-recovery, and `instance="<id>"`-labeled Prometheus metrics.
    * Register new instances live via `POST /api/v1/instances` or the Web UI **+ Add Instance** modal, and execute fleet-wide runs via `POST /api/v1/runs/all`.
+9. **Schedule Conflict Scanner, 1-Click Orchestration & Smart Client Onboarding**
+   * Scans NetWorker workflow/action schedules across Hourly, Daily, Weekly, and Monthly cadences to pinpoint overlapping windows (`DAILY_WEEKLY_COLLISION`, `HOURLY_WINDOW_COLLISION`, `WEEKLY_MONTHLY_COLLISION`) and suppresses correlated false-positive failures (`FALSE_POSITIVE_SCHEDULE_CONFLICT`).
+   * **1-Click Schedule Orchestration:** Apply individual merge blueprints, fix individual retention/coverage gaps, or click **Orchestrate All Schedule Fixes** (`POST /api/v1/schedules/orchestrate`) to consolidate workflows, inject hourly blackout windows, and upgrade retention via NetWorker REST API or `nsradmin`.
+   * **Smart Client Onboarding:** Just specify how many recovery days you want to keep (e.g., `7` days) via UI, `POST /api/v1/onboarding/plan|provision`, or `smartworker onboard --client <host> --days 7` — SmartWorker automatically computes recovery-safe retention/browse (`>= 15d` for 7d weekly full so `>= 2` full backups stay on disk for previous-week incremental jumps), selects the healthiest Data Domain/pool, picks a conflict-free start window, and pairs hourly blackout windows if requested.
+10. **Least-Privilege NetWorker Admin Portal (Multi-User RBAC, Encrypted Vault & Local Break-Glass Recovery)**
+    * Use SmartWorker as your team's primary NetWorker admin console so operators do not need direct NetWorker NMC/root access except for deep troubleshooting.
+    * Four RBAC roles (`viewer`, `operator`, `senior_operator`, `admin`), scrypt password hashing, brute-force lockout protection, SHA-256 session tokens, immutable `security_audit_log`, and `AES-256-GCM` encrypted SQLite credential vault (`auth_vault.db`).
+    * **Local Break-Glass Admin Recovery:** If all admins are locked out or forget logins, run `python3 -m smartworker reset-admin-password --auth-db /data/auth_vault.db --username admin` locally on the host/container to unlock the account, revoke stale sessions, and generate a high-entropy random password.
+11. **CyberArk PAM Integration (PSM Launch + CPM Password Rotation)**
+    * **PSM Launch:** Stable WebForm Dispatcher field IDs (`#login-username`, `#login-password`, `#btn-login-submit`) on `/login` PLUS single-use short-lived launch tokens (`POST /api/v1/cyberark/launch-token` -> `/?cyberark_token=...`).
+    * **CPM Password Rotation:** Full CyberArk CPM lifecycle endpoints (`POST /api/v1/cyberark/verify`, `/rotate-password`, `/reconcile`) supporting both SmartWorker user accounts and live encrypted rotation of vaulted NetWorker/Data Domain service credentials.
+12. **Role-Gated Direct NetWorker & Data Domain CLI Console**
+    * Run allowlisted NetWorker (`mminfo`, `jobquery`, `nsrinfo`, read-only `nsradmin-print`, `nsrworkflow`, `jobkill`, `nsrim`, `nsrstage`, `nsrmm-delete`, `nsradmin-update`) and Data Domain (`df`, `filesys status`, `mtree list`, `filesys clean start`) commands directly from SmartWorker (`POST /api/v1/cli/execute` or Web UI **Direct CLI Console** tab) with strict shell-injection blocking, role gating, and audit logging.
+13. **Daily Genuine Backup Failure Email Alerts**
+    * Sends low-noise HTML + plain-text daily email digests (`smtplib`) to NetWorker admins and schedule watchers (`[alerts]` / `/api/v1/alerts/config` & `/api/v1/alerts/send`), automatically filtering out `FALSE_POSITIVE_SCHEDULE_CONFLICT` noise and deduplicating to once per day (`daily_once = true`).
 
 ---
 

@@ -107,3 +107,45 @@ enabled = true
 stuck_job_hours = 12.0
 failure_storm_threshold = 3
 dd_critical_full_pct = 95.0
+
+[schedule_audit]
+# Scan NetWorker schedules for conflicts (false-positive failures), suggest merged Hourly/Daily/Weekly
+# timetables, and detect retention/coverage gaps (e.g., 7-day retention failing the >=2 Full backups rule)
+enabled = true
+min_full_backups_retained = 2
+retention_safety_buffer_days = 1
+max_incremental_chain_days = 14
+max_allowed_hourly_gap_hours = 4.0
+check_actual_full_copies_on_disk = true
+
+[security]
+# Run SmartWorker as the least-privilege NetWorker admin portal (with CyberArk PAM + encrypted SQLite vault)
+auth_enabled = true
+auth_db_path = "/data/auth_vault.db"
+max_failed_logins = 5
+lockout_minutes = 15
+session_ttl_hours = 12
+# Env var holding CyberArk CPM/PSM API token (passed in X-CyberArk-Token header)
+cyberark_cpm_token_env = "SMARTWORKER_CYBERARK_TOKEN"
+# Optional CyberArk AIM/CCP REST URL for runtime credential retrieval
+cyberark_ccp_url = ""
+cyberark_app_id = ""
+
+[alerts]
+# Daily email digest to NetWorker admins / schedule watchers (genuine backup failures only!)
+enabled = false
+smtp_host = "smtp.corp.local"
+smtp_port = 587
+use_starttls = true
+use_ssl = false
+smtp_username = ""
+smtp_password_env = "SMARTWORKER_SMTP_PASSWORD"
+from_addr = "smartworker@corp.local"
+to_addrs = ["backup-admin@corp.local", "schedule-watcher@corp.local"]
+subject_prefix = "[SmartWorker]"
+daily_once = true
+daily_digest_hour_utc = 8
+only_send_on_genuine_failures = true
+suppress_false_positives = true
+include_critical_incidents = true
+include_critical_schedule_gaps = true

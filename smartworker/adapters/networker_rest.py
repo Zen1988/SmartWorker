@@ -21,6 +21,7 @@ from smartworker.models import (
     NetWorkerDevice,
     SavesetRecord,
     StaleSaveset,
+    WorkflowSchedule,
     WorkflowTree,
 )
 
@@ -401,3 +402,194 @@ class NetWorkerRestAdapter(NetWorkerAdapter):
             )
         candidates.sort(key=lambda c: c.created_at)
         return candidates
+
+    def list_workflow_schedules(self) -> list[WorkflowSchedule]:
+        """Query NetWorker Protection Policies, Workflows, Actions, and Protection Groups for schedule audit."""
+        pool_to_dd = self._build_pool_to_dd_map()
+        group_to_clients: dict[str, list[str]] = {}
+        try:
+            groups_resp = self._request("GET", "/protectiongroups")
+            for grp in groups_resp.get("protectionGroups", []) or []:
+                gname = str(grp.get("name", ""))
+                work_items = grp.get("workItemQueries") or grp.get("clients") or []
+                if isinstance(work_items, list) and work_items:
+                    group_to_clients[gname] = [str(x) for x in work_items]
+        except AdapterError:
+            group_to_clients = {}
+
+        policies_resp = self._request("GET", "/protectionpolicies")
+        schedules: list[WorkflowSchedule] = []
+        day_keys = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+
+        for pol in policies_resp.get("protectionPolicies", []):
+            pol_name = str(pol.get("name", ""))
+            wf_resp = self._request(
+                "GET", f"/protectionpolicies/{urllib.parse.quote(pol_name)}/workflows"
+            )
+            for wf in wf_resp.get("workflows", []):
+                wf_name = str(wf.get("name", ""))
+                wf_enabled = bool(wf.get("enabled", True))
+                start_time = str(wf.get("startTime", "22:00") or "22:00")[:5]
+                raw_interval = str(wf.get("startInterval", wf.get("interval", "")) or "").strip()
+                interval_hours: float | None = None
+                if ":" in raw_interval:
+                    try:
+                        hh, mm = raw_interval.split(":", 1)
+                        total_h = int(hh) + int(mm) / 60.0
+                        if 0 < total_h < 24.0:
+                            interval_hours = total_h
+                    except ValueError:
+                        interval_hours = None
+
+                groups = list(wf.get("protectionGroups", []) or [])
+                clients: list[str] = []
+                for g in groups:
+                    clients.extend(group_to_clients.get(str(g), [str(g)]))
+                if not clients:
+                    clients = [wf_name]
+
+                for act in wf.get("actions", []) or []:
+                    act_data = act.get("actionSpecificData", {}) or {}
+                    backup = act_data.get("backup")
+                    if not backup:
+                        continue
+                    act_name = str(act.get("name", "backup"))
+                    traditional = backup.get("backupSpecificData", {}).get("traditional", {})
+                    pool_name = str(
+                        backup.get("destinationPool")
+                        or traditional.get("destinationPool")
+                        or ""
+                    )
+                    retention = _parse_retention_days(backup.get("retentionPeriod"))
+                    browse_raw = backup.get("browsePeriod") or traditional.get("browsePeriod")
+                    browse_days = _parse_retention_days(browse_raw) if browse_raw else None
+
+                    activities = act.get("scheduleActivities") or []
+                    period = str(act.get("schedulePeriod", "Week") or "Week").lower()
+                    day_levels: dict[str, str] = {}
+                    if isinstance(activities, list) and len(activities) >= 7:
+                        for d_key, act_lvl in zip(day_keys, activities[:7]):
+                            lvl = str(act_lvl).strip().lower()
+                            day_levels[d_key] = "incr" if lvl in ("incremental", "incr", "1", "2", "3", "4", "5", "6", "7", "8", "9") else lvl
+
+                    if interval_hours is not None:
+                        cadence = "hourly"
+                    elif "month" in period:
+                        cadence = "monthly"
+                    elif day_levels and sum(1 for v in day_levels.values() if v != "skip") <= 1:
+                        cadence = "weekly"
+                    else:
+                        cadence = "daily"
+
+                    schedules.append(
+                        WorkflowSchedule(
+                            policy_name=pol_name,
+                            workflow_name=wf_name,
+                            action_name=act_name,
+                            clients=clients,
+                            saveset_scope=str(traditional.get("saveSet", "All") or "All"),
+                            workload_type="vmware" if "vproxy" in str(backup.get("backupType", "")).lower() else "filesystem",
+                            cadence=cadence,
+                            start_time=start_time,
+                            interval_hours=interval_hours,
+                            estimated_duration_min=180 if cadence in ("weekly", "monthly") else (15 if cadence == "hourly" else 45),
+                            day_levels=day_levels,
+                            retention_days=retention,
+                            browse_days=browse_days,
+                            pool_name=pool_name,
+                            target_dd=pool_to_dd.get(pool_name, ""),
+                            enabled=wf_enabled and bool(act.get("enabled", True)),
+                            schedule_name=str(act.get("scheduleName", "")),
+                        )
+                    )
+        return schedules
+
+    def apply_workflow_schedule(self, schedule: WorkflowSchedule) -> tuple[bool, str]:
+        """Create or update a NetWorker Protection Policy Workflow & Backup Action via REST API v3."""
+        day_keys = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+        activities = [schedule.day_levels.get(d, "incr") for d in day_keys]
+        p = urllib.parse.quote(schedule.policy_name)
+        w = urllib.parse.quote(schedule.workflow_name)
+
+        interval_str = ""
+        if schedule.cadence == "hourly" and schedule.interval_hours:
+            hrs = int(schedule.interval_hours)
+            mins = int(round((schedule.interval_hours - hrs) * 60))
+            interval_str = f"{hrs:02d}:{mins:02d}"
+
+        try:
+            wf = self._request("GET", f"/protectionpolicies/{p}/workflows/{w}")
+            exists = True
+        except AdapterError:
+            exists = False
+            wf = {
+                "name": schedule.workflow_name,
+                "enabled": schedule.enabled,
+                "startTime": schedule.start_time,
+                "protectionGroups": list(schedule.clients),
+                "actions": [
+                    {
+                        "name": schedule.action_name,
+                        "enabled": schedule.enabled,
+                        "schedulePeriod": "Week",
+                        "scheduleActivities": activities,
+                        "actionSpecificData": {
+                            "backup": {
+                                "destinationPool": schedule.pool_name,
+                                "retentionPeriod": f"{schedule.retention_days} Days",
+                                "browsePeriod": f"{schedule.browse_days or schedule.retention_days} Days",
+                            }
+                        },
+                    }
+                ],
+            }
+
+        wf["enabled"] = schedule.enabled
+        wf["startTime"] = schedule.start_time
+        if interval_str:
+            wf["startInterval"] = interval_str
+        if schedule.blackout_windows:
+            wf["comment"] = f"SmartWorker blackout: {','.join(schedule.blackout_windows)}"
+
+        for act in wf.get("actions", []) or []:
+            if act.get("name") == schedule.action_name:
+                act["enabled"] = schedule.enabled
+                act["schedulePeriod"] = "Week"
+                act["scheduleActivities"] = activities
+                backup = (act.get("actionSpecificData") or {}).get("backup")
+                if backup is not None:
+                    if schedule.pool_name:
+                        backup["destinationPool"] = schedule.pool_name
+                    backup["retentionPeriod"] = f"{schedule.retention_days} Days"
+                    backup["browsePeriod"] = f"{schedule.browse_days or schedule.retention_days} Days"
+
+        if exists:
+            self._request("PUT", f"/protectionpolicies/{p}/workflows/{w}", body=wf)
+            return True, f"REST PUT updated workflow schedule '{schedule.tree_id}' (ret={schedule.retention_days}d)"
+        self._request("POST", f"/protectionpolicies/{p}/workflows", body=wf)
+        return True, f"REST POST created workflow schedule '{schedule.tree_id}' (ret={schedule.retention_days}d)"
+
+    def disable_workflow_schedule(
+        self, policy_name: str, workflow_name: str, action_name: str = "backup"
+    ) -> tuple[bool, str]:
+        p = urllib.parse.quote(policy_name)
+        w = urllib.parse.quote(workflow_name)
+        wf = self._request("GET", f"/protectionpolicies/{p}/workflows/{w}")
+        wf["enabled"] = False
+        for act in wf.get("actions", []) or []:
+            if act.get("name") == action_name:
+                act["enabled"] = False
+        self._request("PUT", f"/protectionpolicies/{p}/workflows/{w}", body=wf)
+        return True, f"REST PUT disabled redundant workflow '{policy_name}/{workflow_name}/{action_name}'"
+
+    def trigger_full_backup(
+        self, policy_name: str, workflow_name: str, action_name: str = "backup"
+    ) -> tuple[bool, str]:
+        p = urllib.parse.quote(policy_name)
+        w = urllib.parse.quote(workflow_name)
+        self._request(
+            "POST",
+            f"/protectionpolicies/{p}/workflows/{w}/op/backup",
+            body={"actions": [{"name": action_name, "level": "full"}]},
+        )
+        return True, f"REST POST started immediate Full backup for '{policy_name}/{workflow_name}/{action_name}'"

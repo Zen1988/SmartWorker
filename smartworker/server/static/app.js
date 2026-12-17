@@ -36,9 +36,9 @@
   function badgeClass(decision) {
     const d = String(decision || "").toUpperCase();
     if (["SELECTED", "RETRY", "PURGE", "NSRIM_EXPIRE", "DD_FILESYS_CLEAN"].includes(d)) return "badge-ok";
-    if (["MOVE_TO_CLOUD", "DD_DATA_MOVEMENT"].includes(d)) return "badge-cloud";
-    if (["BLOCK_CREDENTIAL", "BLOCK_CAPACITY", "BLOCK_CONFIG", "BLOCK_DD_READONLY", "SIZE_JUMP", "DEDUP_DROP"].includes(d)) return "badge-danger";
-    if (d.startsWith("SKIP_") || d === "ALERT_UNKNOWN" || d === "NEW_OBJECT") return "badge-warn";
+    if (["MOVE_TO_CLOUD", "DD_DATA_MOVEMENT", "MERGE_WITH_HOURLY_BLACKOUT", "MERGE_DAILY_WEEKLY_SINGLE_WORKFLOW", "MERGE_WEEKLY_MONTHLY_OVERRIDE", "STAGGER_WINDOWS"].includes(d)) return "badge-cloud";
+    if (["BLOCK_CREDENTIAL", "BLOCK_CAPACITY", "BLOCK_CONFIG", "BLOCK_DD_READONLY", "SIZE_JUMP", "DEDUP_DROP", "CRITICAL", "INSUFFICIENT_FULL_RETENTION", "NO_FULL_BACKUP", "DISABLED_COVERAGE"].includes(d)) return "badge-danger";
+    if (d.startsWith("SKIP_") || d === "ALERT_UNKNOWN" || d === "NEW_OBJECT" || d === "WARNING" || d === "FALSE_POSITIVE_SCHEDULE_CONFLICT" || d === "UNCOVERED_DAYS" || d === "BELOW_MIN_FULL_COPIES" || d === "BROWSE_WINDOW_GAP") return "badge-warn";
     return "badge-neutral";
   }
 
@@ -261,9 +261,13 @@
     const credBlocks = (r.retry_decisions || []).filter((x) => x.decision === "BLOCK_CREDENTIAL").length;
     const anomalies = (r.growth_anomalies || []).length;
     const incidents = (r.incidents || []).length;
+    const schedConflicts = (r.schedule_conflicts || []).length;
+    const schedGaps = (r.schedule_gaps || []).length;
 
     $("run-kpis").innerHTML = `
       ${incidents ? `<span class="kpi-inline"><span class="badge badge-danger">Incidents ${incidents}</span></span>` : ""}
+      ${schedConflicts ? `<span class="kpi-inline"><span class="badge badge-warn">Sched Conflicts ${schedConflicts}</span></span>` : ""}
+      ${schedGaps ? `<span class="kpi-inline"><span class="badge badge-danger">Retention/Cov Gaps ${schedGaps}</span></span>` : ""}
       <span class="kpi-inline">Purges <strong>${purges}</strong></span>
       <span class="kpi-inline">Cloud Offloads <strong>${cloudMoves}</strong></span>
       <span class="kpi-inline">Steered Workflows <strong>${steers}</strong></span>
@@ -279,6 +283,7 @@
     );
     $("count-retry").textContent = String((r.retry_decisions || []).length);
     $("count-growth").textContent = String(anomalies);
+    $("count-schedules").textContent = String(schedConflicts + schedGaps);
 
     renderIncidents(r);
     renderDdGrid(r);
@@ -287,6 +292,7 @@
     renderTier3(r);
     renderRetryTab(r);
     renderGrowthTab(r);
+    renderSchedulesTab(r);
     $("raw-json").textContent = JSON.stringify(r, null, 2);
   }
 
@@ -599,6 +605,146 @@
     `;
   }
 
+  function renderSchedulesTab(r) {
+    const gaps = r.schedule_gaps || [];
+    const conflicts = r.schedule_conflicts || [];
+    const merges = r.schedule_merge_suggestions || [];
+
+    const allBtn = $("btn-orchestrate-all");
+    if (allBtn) {
+      allBtn.disabled = !gaps.length && !merges.length;
+    }
+
+    if (!gaps.length) {
+      $("schedule-gaps-content").innerHTML = `<div class="empty-state">All scanned schedules satisfy the &ge; 2 Full backups retention rule and have full 7-day coverage.</div>`;
+    } else {
+      $("schedule-gaps-content").innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Severity / Type</th>
+                <th>Client &amp; Workflow</th>
+                <th>Retention / Fulls</th>
+                <th>Issue &amp; Recommended Fix</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${gaps.map((g) => {
+                const retCol = g.current_retention_days !== null && g.current_retention_days !== undefined
+                  ? `${g.current_retention_days}d &rarr; <strong>&ge; ${g.recommended_retention_days}d</strong><br><span style="color:var(--ink-subtle);font-size:11px;">Fulls: ${g.guaranteed_full_copies ?? "?"}/${g.required_full_copies} min</span>`
+                  : (g.uncovered_days && g.uncovered_days.length ? `Skipped: ${g.uncovered_days.map((d) => d.toUpperCase()).join(", ")}` : `Min ${g.required_full_copies} fulls`);
+                return `
+                  <tr>
+                    <td>
+                      <span class="badge ${badgeClass(g.severity)}">${esc(g.severity)}</span><br>
+                      <span class="mono" style="font-size:11px;color:var(--ink-subtle);">${esc(g.gap_type)}</span>
+                    </td>
+                    <td class="mono">${esc(g.client)}<br><span style="color:var(--ink-subtle);font-size:11px;">${esc(g.workflow_id)}</span></td>
+                    <td class="mono">${retCol}</td>
+                    <td class="reason-text">
+                      <strong>${esc(g.title)}</strong><br>
+                      ${esc(g.summary)}<br>
+                      <span style="color:var(--ok);"><strong>Fix:</strong> ${esc(g.recommendation)}</span>
+                    </td>
+                    <td>
+                      <button class="btn btn-primary btn-sm" type="button" data-fix-gap="${esc(g.gap_id)}">1-Click Fix</button>
+                    </td>
+                  </tr>
+                `;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+      $("schedule-gaps-content").querySelectorAll("button[data-fix-gap]").forEach((btn) => {
+        btn.addEventListener("click", () => orchestrateSchedules("gap", btn.dataset.fixGap));
+      });
+    }
+
+    if (!conflicts.length) {
+      $("schedule-conflicts-content").innerHTML = `<div class="empty-state">Zero overlapping backup schedule conflicts detected across ${esc(r.schedules_scanned || 0)} scanned schedules.</div>`;
+    } else {
+      $("schedule-conflicts-content").innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Severity / Type</th>
+                <th>Client</th>
+                <th>Colliding Workflows</th>
+                <th>Overlap Window</th>
+                <th>False-Positive Jobs &amp; Impact</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${conflicts.map((c) => `
+                <tr>
+                  <td>
+                    <span class="badge ${badgeClass(c.severity)}">${esc(c.severity)}</span><br>
+                    <span class="mono" style="font-size:11px;color:var(--ink-subtle);">${esc(c.conflict_type)}</span>
+                  </td>
+                  <td class="mono">${esc(c.client)}<br><span style="color:var(--ink-subtle);font-size:11px;">${esc(c.saveset_scope)}</span></td>
+                  <td class="mono">${esc(c.workflow_a)}<br>&harr; ${esc(c.workflow_b)}</td>
+                  <td class="mono">${esc((c.overlap_days || []).map((d) => d.toUpperCase()).join(", "))}<br><span style="color:var(--ink-subtle);font-size:11px;">${esc(c.overlap_window)}</span></td>
+                  <td class="reason-text">
+                    ${(c.false_positive_job_ids || []).length ? `<span class="badge badge-warn">False-Positive: ${esc(c.false_positive_job_ids.join(", "))}</span><br>` : ""}
+                    ${esc(c.summary)}
+                  </td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    if (!merges.length) {
+      $("schedule-merges-content").innerHTML = `<div class="empty-state">No schedule consolidation merges needed.</div>`;
+    } else {
+      $("schedule-merges-content").innerHTML = `
+        <div class="anomaly-list">
+          ${merges.map((m) => `
+            <div class="anomaly-item">
+              <div class="anomaly-head">
+                <div>
+                  <span class="badge ${badgeClass(m.strategy)}">${esc(m.strategy)}</span>
+                  <strong class="mono" style="margin-left:8px;">${esc(m.client)} &rarr; ${esc(m.proposed_workflow_name)}</strong>
+                  <span class="mono" style="color:var(--ink-subtle);font-size:12px;margin-left:8px;">
+                    scope=${esc(m.saveset_scope)} &middot; retention=${esc(m.proposed_retention_days)}d
+                  </span>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="badge badge-ok">Eliminates ${esc(m.eliminated_conflicts)} conflict(s)</span>
+                  <button class="btn btn-primary btn-sm" type="button" data-apply-merge="${esc(m.suggestion_id)}">1-Click Apply Merge</button>
+                </div>
+              </div>
+              <div class="reason-text" style="max-width:none;">${esc(m.rationale)}</div>
+              ${m.hourly_cadence ? `<div class="mono" style="font-size:12px;margin-top:6px;color:var(--cloud);"><strong>Hourly Cadence:</strong> ${esc(m.hourly_cadence)}</div>` : ""}
+              <div class="contributors">
+                ${Object.entries(m.proposed_schedule_matrix || {}).map(([dayK, spec]) => `
+                  <div class="contributor-row">
+                    <span><strong>${esc(dayK.toUpperCase())}</strong></span>
+                    <span>${esc(spec)}</span>
+                  </div>
+                `).join("")}
+              </div>
+              ${(m.implementation_steps || []).length ? `
+                <ol class="incident-runbook" style="margin-top:10px;">
+                  ${m.implementation_steps.map((s) => `<li>${esc(s)}</li>`).join("")}
+                </ol>
+              ` : ""}
+            </div>
+          `).join("")}
+        </div>
+      `;
+      $("schedule-merges-content").querySelectorAll("button[data-apply-merge]").forEach((btn) => {
+        btn.addEventListener("click", () => orchestrateSchedules("merge", btn.dataset.applyMerge));
+      });
+    }
+  }
+
   function renderStateTab() {
     const s = state.dbState;
     if (!s) return;
@@ -794,6 +940,10 @@
         cmd: `curl -s ${base}/metrics`,
       },
       {
+        title: `Schedule Conflict, Merge & >=2 Full Gap Audit (${iid})`,
+        cmd: `curl -s "${base}/api/v1/instances/${iid}/schedules/audit?min_full_backups_retained=2" | jq`,
+      },
+      {
         title: `Self-Healthcheck & SQLite Auto-Recovery (${iid})`,
         cmd: `curl -s -X POST ${base}/api/v1/instances/${iid}/self-check | jq`,
       },
@@ -975,12 +1125,435 @@
         showToast("Clipboard unavailable");
       }
     });
+
+    // ---- 1-Click Schedule Orchestration & Smart Client Onboarding ----
+    $("btn-orchestrate-all").addEventListener("click", () => orchestrateSchedules("all", null));
+    $("btn-onb-plan").addEventListener("click", () => runOnboarding(false));
+    $("btn-onb-provision").addEventListener("click", () => runOnboarding(true));
+
+    // ---- Direct NetWorker CLI Wrapper Console ----
+    $("cli-cmd-select").addEventListener("change", () => {
+      const spec = (state.cliCommands || []).find((c) => c.command_id === $("cli-cmd-select").value);
+      if (spec) $("cli-args-input").value = spec.example_args || "";
+    });
+    $("btn-cli-run").addEventListener("click", runWrappedCli);
+
+    // ---- Admin: RBAC Users, Vault, CyberArk & Genuine-Failure Email Alerts ----
+    $("btn-create-user").addEventListener("click", createRbacUser);
+    $("btn-refresh-admin").addEventListener("click", refreshAdminTab);
+    $("btn-alert-save").addEventListener("click", saveAlertConfig);
+    $("btn-alert-preview").addEventListener("click", () => triggerAlert(true));
+    $("btn-cyberark-test-launch").addEventListener("click", generateCyberArkLaunchLink);
+
+    // ---- Auth / CyberArk PSM Login Modal ----
+    $("btn-auth-open").addEventListener("click", () => {
+      $("login-error").textContent = "";
+      $("login-modal").classList.add("open");
+      $("login-username").focus();
+    });
+    $("btn-login-cancel").addEventListener("click", () => $("login-modal").classList.remove("open"));
+    $("btn-login-submit").addEventListener("click", submitLogin);
+    $("btn-logout").addEventListener("click", submitLogout);
+  }
+
+  async function orchestrateSchedules(action, targetId) {
+    try {
+      const res = await apiFetch(instUrl("/schedules/orchestrate"), {
+        method: "POST",
+        body: JSON.stringify({
+          action,
+          target_id: targetId,
+          apply: true,
+          mock: isMockSelected(),
+        }),
+      });
+      showToast(
+        `Applied ${res.changes_count} schedule change(s) — remaining conflicts: ${res.post_audit.conflicts_count}, gaps: ${res.post_audit.gaps_count}`
+      );
+      await executeRun(false);
+      await refreshAdminTab();
+    } catch (err) {
+      showToast(`Orchestration failed: ${err.message}`);
+    }
+  }
+
+  async function runOnboarding(provision) {
+    const client = $("onb-client").value.trim();
+    if (!client) {
+      showToast("Enter a client hostname or VM name to onboard");
+      return;
+    }
+    const payload = {
+      client,
+      desired_recovery_days: parseInt($("onb-days").value, 10) || 7,
+      saveset_scope: $("onb-saveset").value.trim() || "All",
+      workload_type: $("onb-workload").value,
+      estimated_full_gib: parseFloat($("onb-gib").value) || 500,
+      include_hourly: $("onb-hourly").value === "true",
+      hourly_interval_hours: 1.0,
+      mock: isMockSelected(),
+    };
+    try {
+      const endpoint = provision ? "/onboarding/provision" : "/onboarding/plan";
+      const res = await apiFetch(instUrl(endpoint), {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      const p = res.plan;
+      const c = res.change;
+      const badge = provision ? `<span class="badge badge-ok">PROVISIONED LIVE</span>` : `<span class="badge badge-cloud">SMART PLAN PREVIEW</span>`;
+      $("onboarding-result").innerHTML = `
+        <div class="anomaly-item" style="margin-bottom:14px;">
+          <div class="anomaly-head">
+            <div>
+              ${badge}
+              <strong class="mono" style="margin-left:8px;">${esc(p.request_client)}</strong>
+              <span class="mono" style="margin-left:8px;font-size:12px;color:var(--ink-subtle);">
+                Requested ${esc(p.desired_recovery_days)}d &rarr; <strong>${esc(p.effective_retention_days)}d Retention/Browse (&ge;${esc(p.guaranteed_full_copies)} Fulls)</strong> &middot; ${esc(p.selected_dd)}/${esc(p.selected_pool)}
+              </span>
+            </div>
+            <span class="badge badge-ok">Verified: 0 Conflicts &middot; 0 Gaps</span>
+          </div>
+          <div class="reason-text" style="max-width:none;"><strong>Recoverability Proof:</strong> ${esc(p.recoverability_proof)}</div>
+          <div class="reason-text" style="max-width:none;margin-top:4px;"><strong>Placement:</strong> ${esc(p.dd_selection_reason)}</div>
+          <div class="contributors">
+            ${Object.entries(p.schedule_matrix || {}).map(([d, spec]) => `
+              <div class="contributor-row"><span><strong>${esc(d.toUpperCase())}</strong></span><span>${esc(spec)}</span></div>
+            `).join("")}
+          </div>
+          ${(c.actions_taken || []).length ? `<div class="mono" style="font-size:11.5px;margin-top:8px;color:var(--ok);">${c.actions_taken.map((a) => esc(a)).join("<br>")}</div>` : ""}
+        </div>
+      `;
+      showToast(provision ? `Provisioned '${client}' (${p.effective_retention_days}d retention on ${p.selected_dd})` : `Smart plan ready for '${client}'`);
+      if (provision) {
+        await executeRun(false);
+        await refreshAdminTab();
+      }
+    } catch (err) {
+      showToast(`Onboarding failed: ${err.message}`);
+    }
+  }
+
+  async function refreshCliCatalog() {
+    try {
+      const data = await apiFetch("/api/v1/cli/commands");
+      state.cliCommands = data.commands || [];
+      const select = $("cli-cmd-select");
+      select.innerHTML = state.cliCommands.map((c) => `
+        <option value="${esc(c.command_id)}" ${c.allowed ? "" : "disabled"}>
+          ${esc(c.command_id)} [${esc(c.min_role)}${c.allowed ? "" : " - LOCKED"}]
+        </option>
+      `).join("");
+      $("cli-presets").innerHTML = state.cliCommands.map((c) => `
+        <button class="btn btn-secondary btn-sm" type="button" data-cli-preset="${esc(c.command_id)}"
+          ${c.allowed ? "" : "disabled title='Insufficient RBAC role'"}
+          style="${c.allowed ? "" : "opacity:0.45;cursor:not-allowed;"}">
+          <span class="mono">${esc(c.command_id)}</span>
+          <span class="badge ${c.read_only ? "badge-ok" : "badge-warn"}" style="margin-left:4px;">${esc(c.min_role)}</span>
+        </button>
+      `).join("");
+      $("cli-presets").querySelectorAll("button[data-cli-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const cid = btn.dataset.cliPreset;
+          const spec = state.cliCommands.find((x) => x.command_id === cid);
+          $("cli-cmd-select").value = cid;
+          $("cli-args-input").value = (spec && spec.example_args) || "";
+          runWrappedCli();
+        });
+      });
+      if (state.cliCommands.length) {
+        $("cli-args-input").value = state.cliCommands[0].example_args || "";
+      }
+    } catch (_) {}
+  }
+
+  async function runWrappedCli() {
+    const command_id = $("cli-cmd-select").value;
+    const args = $("cli-args-input").value.trim();
+    if (!command_id) return;
+    $("cli-meta").textContent = `Running ${command_id} ${args}...`;
+    try {
+      const res = await apiFetch(instUrl("/cli/execute"), {
+        method: "POST",
+        body: JSON.stringify({ command_id, args, mock: isMockSelected() }),
+      });
+      $("cli-meta").innerHTML = `
+        <span class="badge ${res.ok ? "badge-ok" : "badge-danger"}">exit=${esc(res.exit_code)}</span>
+        &nbsp;<span class="mono">${esc(res.executed_command)}</span>
+        &middot; ${esc(res.duration_ms)} ms &middot; ${res.mock_mode ? "mock" : "live"}
+      `;
+      $("cli-output").textContent = res.output || "(no output)";
+      await refreshAdminTab();
+    } catch (err) {
+      $("cli-meta").innerHTML = `<span class="badge badge-danger">BLOCKED / ERROR</span> ${esc(err.message)}`;
+      $("cli-output").textContent = err.message;
+    }
+  }
+
+  async function refreshAuthStatus() {
+    try {
+      const me = await apiFetch("/api/v1/auth/me");
+      state.auth = me;
+      if (me.authenticated && me.user) {
+        $("user-label").textContent = `${me.user.username} (${me.user.role}${me.user.source === "cyberark_psm" ? " · CyberArk" : ""})`;
+      } else {
+        $("user-label").textContent = "Not signed in";
+        if (me.auth_enabled) $("login-modal").classList.add("open");
+      }
+    } catch (_) {}
+  }
+
+  async function submitLogin() {
+    const username = $("login-username").value.trim();
+    const password = $("login-password").value;
+    $("login-error").textContent = "";
+    try {
+      const res = await apiFetch("/api/v1/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      });
+      $("login-modal").classList.remove("open");
+      $("login-password").value = "";
+      showToast(`Signed in as ${res.user.username} (${res.user.role})`);
+      await Promise.all([refreshAuthStatus(), refreshCliCatalog(), refreshAdminTab()]);
+    } catch (err) {
+      $("login-error").textContent = err.message;
+    }
+  }
+
+  async function submitLogout() {
+    try {
+      await apiFetch("/api/v1/auth/logout", { method: "POST" });
+      $("login-modal").classList.remove("open");
+      showToast("Signed out");
+      await Promise.all([refreshAuthStatus(), refreshCliCatalog(), refreshAdminTab()]);
+    } catch (err) {
+      showToast(`Logout error: ${err.message}`);
+    }
+  }
+
+  async function refreshAdminTab() {
+    // Load Alert Config
+    try {
+      const ac = await apiFetch(instUrl("/alerts/config"));
+      const a = ac.alerts || {};
+      $("alert-enabled").value = String(Boolean(a.enabled));
+      $("alert-smtp-host").value = a.smtp_host || "smtp.corp.local";
+      $("alert-smtp-port").value = a.smtp_port || 587;
+      $("alert-to").value = (a.to_addrs || []).join(", ");
+      $("alert-suppress-fp").value = String(a.suppress_false_positives !== false);
+    } catch (_) {}
+
+    // Load RBAC Users, Vault & Audit Log (requires admin permission)
+    try {
+      const [usersResp, vaultResp, auditResp] = await Promise.all([
+        apiFetch("/api/v1/admin/users"),
+        apiFetch("/api/v1/admin/vault/secrets"),
+        apiFetch("/api/v1/admin/audit-log?limit=25"),
+      ]);
+      const users = usersResp.users || [];
+      $("admin-users-table").innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Username</th><th>Role</th><th>Status / CyberArk</th><th>Last Login</th><th>Actions</th></tr></thead>
+            <tbody>
+              ${users.map((u) => `
+                <tr>
+                  <td class="mono"><strong>${esc(u.username)}</strong><br><span style="font-size:11px;color:var(--ink-subtle);">${esc(u.display_name)}</span></td>
+                  <td><span class="badge ${u.role === "admin" ? "badge-danger" : u.role === "viewer" ? "badge-neutral" : "badge-cloud"}">${esc(u.role)}</span></td>
+                  <td class="mono">${u.is_locked ? `<span class="badge badge-danger">LOCKED</span>` : u.disabled ? `<span class="badge badge-warn">DISABLED</span>` : `<span class="badge badge-ok">ACTIVE</span>`} ${u.cyberark_managed ? `<span class="badge badge-cloud">CyberArk</span>` : ""}</td>
+                  <td class="mono" style="font-size:12px;">${esc(u.last_login_at ? new Date(u.last_login_at).toLocaleString() : "never")}</td>
+                  <td>
+                    <button class="btn btn-secondary btn-sm" type="button" data-unlock-user="${esc(u.username)}">Unlock</button>
+                    <button class="btn btn-secondary btn-sm" type="button" data-reset-user="${esc(u.username)}">Reset Pwd</button>
+                  </td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+      $("admin-users-table").querySelectorAll("button[data-unlock-user]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiFetch(`/api/v1/admin/users/${encodeURIComponent(btn.dataset.unlockUser)}/unlock`, { method: "POST" });
+            showToast(`Unlocked user '${btn.dataset.unlockUser}'`);
+            await refreshAdminTab();
+          } catch (e) { showToast(e.message); }
+        });
+      });
+      $("admin-users-table").querySelectorAll("button[data-reset-user]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const r = await apiFetch(`/api/v1/admin/users/${encodeURIComponent(btn.dataset.resetUser)}/reset-password`, {
+              method: "POST",
+              body: JSON.stringify({}),
+            });
+            $("admin-users-banner").innerHTML = `<div class="anomaly-item" style="margin-bottom:10px;"><strong>Temporary Password for ${esc(btn.dataset.resetUser)}:</strong> <code class="mono">${esc(r.generated_password)}</code> (copy now — shown once!)</div>`;
+            await refreshAdminTab();
+          } catch (e) { showToast(e.message); }
+        });
+      });
+
+      const secrets = vaultResp.secrets || [];
+      $("admin-vault-box").innerHTML = `
+        <div class="anomaly-item" style="margin-bottom:10px;">
+          <div><strong>Vault Encryption:</strong> <span class="badge badge-ok">${esc(vaultResp.encryption_algorithm)}</span> &middot; <span class="mono">${esc(vaultResp.auth_db_path)}</span> &middot; Vaulted Secrets: <strong>${secrets.length}</strong></div>
+          <div style="margin-top:6px;"><strong>Local Break-Glass Admin Recovery (if all admins locked out):</strong></div>
+          <pre class="snippet-code" style="margin-top:4px;">${esc(vaultResp.breakglass_command)}</pre>
+          <div style="margin-top:6px;font-size:12px;color:var(--ink-muted);">
+            <strong>CyberArk PAM Integration:</strong> PSM WebForm IDs (<code class="mono">#login-username</code>, <code class="mono">#login-password</code>, <code class="mono">#btn-login-submit</code>) &middot;
+            CPM Rotation Endpoints: <code class="mono">POST /api/v1/cyberark/verify</code>, <code class="mono">/rotate-password</code>, <code class="mono">/reconcile</code>
+          </div>
+          <div id="cyberark-launch-link-out" style="margin-top:6px;"></div>
+        </div>
+      `;
+
+      const entries = auditResp.entries || [];
+      $("admin-audit-table").innerHTML = entries.length ? `
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>Actor / Role</th><th>Action</th><th>Target</th><th>Outcome</th><th>Detail</th></tr></thead>
+            <tbody>
+              ${entries.map((e) => `
+                <tr>
+                  <td class="mono" style="font-size:11.5px;">${esc(new Date(e.timestamp).toLocaleString())}</td>
+                  <td class="mono">${esc(e.actor)} (${esc(e.actor_role)})</td>
+                  <td class="mono">${esc(e.action)}</td>
+                  <td class="mono">${esc(e.target)}</td>
+                  <td><span class="badge ${e.outcome === "success" ? "badge-ok" : "badge-danger"}">${esc(e.outcome)}</span></td>
+                  <td class="reason-text">${esc(e.detail)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      ` : `<div class="empty-state">No audit events recorded yet.</div>`;
+    } catch (err) {
+      $("admin-users-table").innerHTML = `<div class="empty-state">Admin role required to manage users, vault &amp; audit log (${esc(err.message)}).</div>`;
+      $("admin-vault-box").innerHTML = "";
+      $("admin-audit-table").innerHTML = "";
+    }
+  }
+
+  async function createRbacUser() {
+    const username = $("new-user-name").value.trim();
+    if (!username) { showToast("Enter a username"); return; }
+    const password = $("new-user-pass").value || null;
+    try {
+      const res = await apiFetch("/api/v1/admin/users", {
+        method: "POST",
+        body: JSON.stringify({
+          username,
+          display_name: $("new-user-display").value.trim(),
+          role: $("new-user-role").value,
+          password,
+          cyberark_managed: $("new-user-ca").value === "true",
+        }),
+      });
+      $("new-user-name").value = "";
+      $("new-user-display").value = "";
+      $("new-user-pass").value = "";
+      if (res.generated_password) {
+        $("admin-users-banner").innerHTML = `<div class="anomaly-item" style="margin-bottom:10px;"><strong>Created '${esc(username)}' (${esc(res.user.role)}):</strong> One-time password <code class="mono">${esc(res.generated_password)}</code></div>`;
+      }
+      showToast(`Created user '${username}' (${res.user.role})`);
+      await refreshAdminTab();
+    } catch (err) {
+      showToast(`Create user failed: ${err.message}`);
+    }
+  }
+
+  async function saveAlertConfig() {
+    const to_addrs = $("alert-to").value.split(",").map((x) => x.trim()).filter(Boolean);
+    try {
+      await apiFetch(instUrl("/alerts/config"), {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: $("alert-enabled").value === "true",
+          smtp_host: $("alert-smtp-host").value.trim() || "localhost",
+          smtp_port: parseInt($("alert-smtp-port").value, 10) || 25,
+          to_addrs,
+          suppress_false_positives: $("alert-suppress-fp").value === "true",
+          daily_once: true,
+        }),
+      });
+      showToast(`Saved email alert config (${to_addrs.length} watcher(s))`);
+    } catch (err) {
+      showToast(`Save alert config failed: ${err.message}`);
+    }
+  }
+
+  async function triggerAlert(dryRun) {
+    const to_addrs = $("alert-to").value.split(",").map((x) => x.trim()).filter(Boolean);
+    try {
+      const res = await apiFetch(instUrl("/alerts/send"), {
+        method: "POST",
+        body: JSON.stringify({
+          dry_run: dryRun,
+          force: true,
+          to_addrs_override: to_addrs.length ? to_addrs : ["backup-admin@corp.local"],
+          mock: isMockSelected(),
+        }),
+      });
+      const ev = res.evaluation;
+      $("alert-preview-box").innerHTML = `
+        <div class="anomaly-item">
+          <div class="anomaly-head">
+            <div><span class="badge badge-cloud">DAILY EMAIL DIGEST PREVIEW</span> <strong class="mono">${esc(ev.subject)}</strong></div>
+            <span class="badge badge-ok">Genuine Fails: ${esc(ev.genuine_failures_count)} &middot; Suppressed False-Positives: ${esc(ev.suppressed_false_positives_count)}</span>
+          </div>
+          <pre class="json-viewer" style="margin-top:8px;">${esc(ev.text_body)}</pre>
+        </div>
+      `;
+      showToast(ev.send_message || "Email preview generated");
+    } catch (err) {
+      showToast(`Alert preview failed: ${err.message}`);
+    }
+  }
+
+  async function generateCyberArkLaunchLink() {
+    try {
+      const res = await apiFetch("/api/v1/cyberark/launch-token", {
+        method: "POST",
+        body: JSON.stringify({
+          username: (state.auth && state.auth.user && state.auth.user.username) || "admin",
+          target_instance: state.activeInstanceId || "nw-prod-1",
+          ttl_seconds: 60,
+        }),
+      });
+      const fullUrl = `${window.location.origin}${res.launch_url_path}`;
+      const el = $("cyberark-launch-link-out");
+      if (el) {
+        el.innerHTML = `<div class="mono" style="font-size:12px;"><strong>Single-Use CyberArk PSM Launch URL (60s TTL):</strong> <a href="${esc(fullUrl)}">${esc(fullUrl)}</a></div>`;
+      }
+      showToast("Issued single-use 60s CyberArk PSM launch token");
+    } catch (err) {
+      showToast(`CyberArk launch token failed: ${err.message}`);
+    }
+  }
+
+  async function handleCyberArkTokenLaunchIfPresent() {
+    const params = new URLSearchParams(window.location.search);
+    const caToken = params.get("cyberark_token");
+    if (!caToken) return;
+    try {
+      const res = await apiFetch(`/api/v1/cyberark/launch?token=${encodeURIComponent(caToken)}`);
+      if (res.target_instance) state.activeInstanceId = res.target_instance;
+      window.history.replaceState({}, document.title, "/");
+      showToast(`CyberArk PSM launched session for ${res.user.username} (${res.user.role})`);
+    } catch (err) {
+      showToast(`CyberArk launch failed: ${err.message}`);
+    }
   }
 
   async function init() {
     bindEvents();
+    await handleCyberArkTokenLaunchIfPresent();
+    await refreshAuthStatus();
     await refreshInstanceList();
     await loadActiveInstanceConfig();
+    await Promise.all([refreshCliCatalog(), refreshAdminTab()]);
     await executeRun(false);
   }
 

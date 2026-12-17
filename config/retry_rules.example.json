@@ -25,6 +25,18 @@
       "description": "OS/DB/vCenter logon or permission denied - NEVER RETRY"
     },
     {
+      "rule_id": "SCHED_ALREADY_RUNNING",
+      "category": "schedule_conflict",
+      "pattern": "(workflow|action|backup|group|client)[^\\n]*(already\\s+(running|in\\s+progress|active|being\\s+backed\\s+up)|is\\s+still\\s+running)",
+      "description": "False-positive failure caused by overlapping schedule/workflow already running for this client"
+    },
+    {
+      "rule_id": "SCHED_LOCK_CONTENTION",
+      "category": "schedule_conflict",
+      "pattern": "(another\\s+(backup|snapshot|task)\\s+is\\s+already\\s+in\\s+progress|unable\\s+to\\s+lock\\s+vm.*another|vss\\s+shadow\\s+copy\\s+already\\s+in\\s+progress|exclusive\\s+backup\\s+lock\\s+held|schedule\\s+conflict)",
+      "description": "False-positive failure caused by VM/DB/VSS lock held by overlapping backup schedule"
+    },
+    {
       "rule_id": "CAP_DD_READONLY",
       "category": "capacity_full",
       "pattern": "(read[- ]only\\s*(mode|device|volume|file\\s*system|filesystem)?|marked\\s+read[- ]only|device\\s+is\\s+not\\s+writable|cannot\\s+write\\s+to\\s+read[- ]only)",

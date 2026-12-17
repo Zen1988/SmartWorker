@@ -15,6 +15,7 @@ from smartworker.models import (
     NetWorkerDevice,
     SavesetRecord,
     StaleSaveset,
+    WorkflowSchedule,
     WorkflowTree,
 )
 
@@ -91,6 +92,26 @@ class NetWorkerAdapter(ABC):
     ) -> tuple[bool, str]:
         """Move an active-tier saveset to a Cloud Tier pool (`nsrstage -m`)."""
         raise AdapterError(f"{self.backend_name} adapter does not implement stage_saveset_to_cloud")
+
+    def list_workflow_schedules(self) -> list[WorkflowSchedule]:
+        """Return workflow/action schedules, cadence, day levels, and retention/browse policies."""
+        return []
+
+    def apply_workflow_schedule(self, schedule: WorkflowSchedule) -> tuple[bool, str]:
+        """Create or update a NetWorker workflow/action schedule, retention, browse, and blackout settings."""
+        raise AdapterError(f"{self.backend_name} adapter does not implement apply_workflow_schedule")
+
+    def disable_workflow_schedule(
+        self, policy_name: str, workflow_name: str, action_name: str = "backup"
+    ) -> tuple[bool, str]:
+        """Disable a redundant/overlapping NetWorker workflow/action schedule."""
+        raise AdapterError(f"{self.backend_name} adapter does not implement disable_workflow_schedule")
+
+    def trigger_full_backup(
+        self, policy_name: str, workflow_name: str, action_name: str = "backup"
+    ) -> tuple[bool, str]:
+        """Start an immediate Full backup run for a workflow (e.g. when < 2 full copies exist on disk)."""
+        raise AdapterError(f"{self.backend_name} adapter does not implement trigger_full_backup")
 
 
 class DataDomainAdapter(ABC):
@@ -180,6 +201,22 @@ class FallbackNetWorkerAdapter(NetWorkerAdapter):
         self, candidate: CloudTierCandidate, target_cloud_pool: str
     ) -> tuple[bool, str]:
         return self._call("stage_saveset_to_cloud", candidate, target_cloud_pool)
+
+    def list_workflow_schedules(self) -> list[WorkflowSchedule]:
+        return self._call("list_workflow_schedules")
+
+    def apply_workflow_schedule(self, schedule: WorkflowSchedule) -> tuple[bool, str]:
+        return self._call("apply_workflow_schedule", schedule)
+
+    def disable_workflow_schedule(
+        self, policy_name: str, workflow_name: str, action_name: str = "backup"
+    ) -> tuple[bool, str]:
+        return self._call("disable_workflow_schedule", policy_name, workflow_name, action_name)
+
+    def trigger_full_backup(
+        self, policy_name: str, workflow_name: str, action_name: str = "backup"
+    ) -> tuple[bool, str]:
+        return self._call("trigger_full_backup", policy_name, workflow_name, action_name)
 
 
 class FallbackDataDomainAdapter(DataDomainAdapter):

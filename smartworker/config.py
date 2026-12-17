@@ -46,6 +46,19 @@ DEFAULT_RETRY_RULES: list[RetryRule] = [
         r"(logon\s+failure|login\s+failed\s+for\s+user|access\s+is\s+denied|permission\s+denied)",
         "OS/DB/vCenter logon or permission denied",
     ),
+    # 1b. Schedule Conflict / False-Positive Overlap -> DO NOT BLIND RETRY
+    RetryRule(
+        "SCHED_ALREADY_RUNNING",
+        "schedule_conflict",
+        r"(workflow|action|backup|group|client)[^\n]*(already\s+(running|in\s+progress|active|being\s+backed\s+up)|is\s+still\s+running)",
+        "False-positive failure: another scheduled backup/workflow is already running for this client",
+    ),
+    RetryRule(
+        "SCHED_LOCK_CONTENTION",
+        "schedule_conflict",
+        r"(another\s+(backup|snapshot|task)\s+is\s+already\s+in\s+progress|unable\s+to\s+lock\s+vm.*another|vss\s+shadow\s+copy\s+already\s+in\s+progress|exclusive\s+backup\s+lock\s+held|schedule\s+conflict)",
+        "False-positive failure: VM/DB/VSS lock held by overlapping backup schedule",
+    ),
     # 2. Capacity / Media Full / Read-Only -> DO NOT BLIND RETRY
     RetryRule(
         "CAP_DD_READONLY",
@@ -187,6 +200,51 @@ class IncidentConfig:
 
 
 @dataclass(slots=True)
+class ScheduleAuditConfig:
+    enabled: bool = True
+    min_full_backups_retained: int = 2  # Must keep >=2 fulls to jump incrementally to any day of previous week
+    retention_safety_buffer_days: int = 1  # Extra grace days so Full #1 doesn't expire if Full #2 runs late
+    max_incremental_chain_days: int = 14
+    max_allowed_hourly_gap_hours: float = 4.0
+    default_full_duration_min: int = 180
+    default_incr_duration_min: int = 45
+    default_hourly_duration_min: int = 15
+    check_actual_full_copies_on_disk: bool = True
+
+
+@dataclass(slots=True)
+class SecurityConfig:
+    auth_enabled: bool = False  # Set True in production/CyberArk deployments to require RBAC login
+    auth_db_path: str = ""  # Defaults to <data_dir>/auth_vault.db
+    max_failed_logins: int = 5
+    lockout_minutes: int = 15
+    session_ttl_hours: int = 12
+    cyberark_cpm_token_env: str = "SMARTWORKER_CYBERARK_TOKEN"
+    cyberark_ccp_url: str = ""
+    cyberark_app_id: str = ""
+
+
+@dataclass(slots=True)
+class AlertConfig:
+    enabled: bool = False
+    smtp_host: str = "localhost"
+    smtp_port: int = 25
+    use_starttls: bool = False
+    use_ssl: bool = False
+    smtp_username: str = ""
+    smtp_password_env: str = "SMARTWORKER_SMTP_PASSWORD"
+    from_addr: str = "smartworker@corp.local"
+    to_addrs: list[str] = field(default_factory=list)  # Admins / schedule watchers
+    subject_prefix: str = "[SmartWorker]"
+    daily_once: bool = True  # Deduplicate daily digest to once per UTC day
+    daily_digest_hour_utc: int = 8
+    only_send_on_genuine_failures: bool = True
+    suppress_false_positives: bool = True  # Exclude FALSE_POSITIVE_SCHEDULE_CONFLICT from backup failure alerts
+    include_critical_incidents: bool = True
+    include_critical_schedule_gaps: bool = True
+
+
+@dataclass(slots=True)
 class SmartWorkerConfig:
     db_path: str = "smartworker.db"
     require_quiet_window: bool = True
@@ -198,6 +256,9 @@ class SmartWorkerConfig:
     cleanup: CleanupConfig = field(default_factory=CleanupConfig)
     cloud_tier: CloudTierConfig = field(default_factory=CloudTierConfig)
     incidents: IncidentConfig = field(default_factory=IncidentConfig)
+    schedule_audit: ScheduleAuditConfig = field(default_factory=ScheduleAuditConfig)
+    security: SecurityConfig = field(default_factory=SecurityConfig)
+    alerts: AlertConfig = field(default_factory=AlertConfig)
     retry_rules: list[RetryRule] = field(default_factory=lambda: list(DEFAULT_RETRY_RULES))
 
     def resolve_password(self, env_var: str) -> str:
@@ -332,6 +393,51 @@ def load_config(path: str | Path | None = None) -> SmartWorkerConfig:
         dd_critical_full_pct=float(inc_raw.get("dd_critical_full_pct", 95.0)),
     )
 
+    sched_raw = data.get("schedule_audit", {})
+    sched_cfg = ScheduleAuditConfig(
+        enabled=bool(sched_raw.get("enabled", True)),
+        min_full_backups_retained=int(sched_raw.get("min_full_backups_retained", 2)),
+        retention_safety_buffer_days=int(sched_raw.get("retention_safety_buffer_days", 1)),
+        max_incremental_chain_days=int(sched_raw.get("max_incremental_chain_days", 14)),
+        max_allowed_hourly_gap_hours=float(sched_raw.get("max_allowed_hourly_gap_hours", 4.0)),
+        default_full_duration_min=int(sched_raw.get("default_full_duration_min", 180)),
+        default_incr_duration_min=int(sched_raw.get("default_incr_duration_min", 45)),
+        default_hourly_duration_min=int(sched_raw.get("default_hourly_duration_min", 15)),
+        check_actual_full_copies_on_disk=bool(sched_raw.get("check_actual_full_copies_on_disk", True)),
+    )
+
+    sec_raw = data.get("security", {})
+    sec_cfg = SecurityConfig(
+        auth_enabled=bool(sec_raw.get("auth_enabled", False)),
+        auth_db_path=str(sec_raw.get("auth_db_path", "")),
+        max_failed_logins=int(sec_raw.get("max_failed_logins", 5)),
+        lockout_minutes=int(sec_raw.get("lockout_minutes", 15)),
+        session_ttl_hours=int(sec_raw.get("session_ttl_hours", 12)),
+        cyberark_cpm_token_env=str(sec_raw.get("cyberark_cpm_token_env", "SMARTWORKER_CYBERARK_TOKEN")),
+        cyberark_ccp_url=str(sec_raw.get("cyberark_ccp_url", "")),
+        cyberark_app_id=str(sec_raw.get("cyberark_app_id", "")),
+    )
+
+    alert_raw = data.get("alerts", {})
+    alert_cfg = AlertConfig(
+        enabled=bool(alert_raw.get("enabled", False)),
+        smtp_host=str(alert_raw.get("smtp_host", "localhost")),
+        smtp_port=int(alert_raw.get("smtp_port", 25)),
+        use_starttls=bool(alert_raw.get("use_starttls", False)),
+        use_ssl=bool(alert_raw.get("use_ssl", False)),
+        smtp_username=str(alert_raw.get("smtp_username", "")),
+        smtp_password_env=str(alert_raw.get("smtp_password_env", "SMARTWORKER_SMTP_PASSWORD")),
+        from_addr=str(alert_raw.get("from_addr", "smartworker@corp.local")),
+        to_addrs=[str(x) for x in alert_raw.get("to_addrs", []) or []],
+        subject_prefix=str(alert_raw.get("subject_prefix", "[SmartWorker]")),
+        daily_once=bool(alert_raw.get("daily_once", True)),
+        daily_digest_hour_utc=int(alert_raw.get("daily_digest_hour_utc", 8)),
+        only_send_on_genuine_failures=bool(alert_raw.get("only_send_on_genuine_failures", True)),
+        suppress_false_positives=bool(alert_raw.get("suppress_false_positives", True)),
+        include_critical_incidents=bool(alert_raw.get("include_critical_incidents", True)),
+        include_critical_schedule_gaps=bool(alert_raw.get("include_critical_schedule_gaps", True)),
+    )
+
     rules = list(DEFAULT_RETRY_RULES)
     if retry_cfg.rules_file:
         rules_path = Path(retry_cfg.rules_file)
@@ -350,5 +456,8 @@ def load_config(path: str | Path | None = None) -> SmartWorkerConfig:
         cleanup=cleanup_cfg,
         cloud_tier=cloud_cfg,
         incidents=inc_cfg,
+        schedule_audit=sched_cfg,
+        security=sec_cfg,
+        alerts=alert_cfg,
         retry_rules=rules,
     )

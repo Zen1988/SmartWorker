@@ -19,15 +19,24 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from smartworker import __version__
+from smartworker.cli_wrapper import list_cli_commands_for_role
 from smartworker.config import SmartWorkerConfig, load_config
 from smartworker.instances import InstanceContext, InstanceManager
+from smartworker.security import (
+    ROLE_PERMISSIONS,
+    VALID_ROLES,
+    AuthenticatedPrincipal,
+    AuthVaultStore,
+    generate_strong_password,
+    has_permission,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -43,6 +52,7 @@ class RunOverrides(BaseModel):
     cloud_min_object_age_days: int | None = Field(default=None, ge=1, le=3650)
     cloud_max_after_move_pct: float | None = Field(default=None, ge=10.0, le=99.0)
     aborted_grace_hours: int | None = Field(default=None, ge=0, le=720)
+    min_full_backups_retained: int | None = Field(default=None, ge=1, le=12)
 
 
 class TriggerRunRequest(BaseModel):
@@ -100,6 +110,145 @@ class CreateInstanceRequest(BaseModel):
     target_max_after_move_pct: float = Field(default=80.0, ge=10.0, le=98.0)
 
 
+class OrchestrateSchedulesRequest(BaseModel):
+    """Single-click schedule change orchestration payload (merge blueprint, gap fix, or all)."""
+
+    action: str = Field(default="all", description="'all' | 'merge' | 'gap'")
+    target_id: str | None = Field(
+        default=None,
+        description="Required when action is 'merge' (e.g. MERGE-001) or 'gap' (e.g. GAP-002).",
+    )
+    apply: bool = Field(
+        default=True,
+        description="True executes NetWorker schedule mutation; False previews exact changes.",
+    )
+    mock: bool | None = Field(default=None)
+
+
+class OnboardingApiRequest(BaseModel):
+    """New client onboarding request — just specify how many days of recovery you want to keep!"""
+
+    client: str = Field(..., min_length=1, description="Hostname or VM name to protect (e.g. 'erp-new-02.corp.local')")
+    desired_recovery_days: int = Field(
+        default=7,
+        ge=1,
+        le=3650,
+        description="How many days back you want to be able to recover incrementally on any day.",
+    )
+    saveset_scope: str = Field(default="All", description="Saveset path, VM, or DB scope (e.g. '/data', 'RMAN:/oradata')")
+    workload_type: str = Field(default="filesystem", description="filesystem | vmware | database | db_logs")
+    include_hourly: bool = Field(default=False, description="Also provision a conflict-free hourly workflow with auto blackout")
+    hourly_interval_hours: float = Field(default=1.0, ge=0.5, le=12.0)
+    estimated_full_gib: float = Field(default=500.0, ge=1.0, le=500_000.0)
+    full_cadence: str = Field(default="auto", description="auto (weekly full) | weekly | daily")
+    preferred_start_time: str | None = Field(default=None, description="Optional HH:MM; auto-shifted if conflicting")
+    preferred_full_day: str | None = Field(default=None, description="Optional sun..sat; auto-balanced if omitted")
+    policy_name: str | None = Field(default=None)
+    mock: bool | None = Field(default=None)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1)
+    new_password: str = Field(..., min_length=8)
+
+
+class CreateUserRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str | None = Field(default=None, description="Optional; auto-generates strong password if omitted")
+    role: str = Field(default="operator", description="viewer | operator | senior_operator | admin")
+    display_name: str = Field(default="")
+    cyberark_managed: bool = Field(default=False)
+    cyberark_safe: str = Field(default="")
+
+
+class UpdateUserRequest(BaseModel):
+    role: str | None = Field(default=None)
+    display_name: str | None = Field(default=None)
+    disabled: bool | None = Field(default=None)
+    cyberark_managed: bool | None = Field(default=None)
+    cyberark_safe: str | None = Field(default=None)
+
+
+class AdminResetPasswordRequest(BaseModel):
+    new_password: str | None = Field(default=None, description="Optional; auto-generates strong password if omitted")
+
+
+class PutVaultSecretRequest(BaseModel):
+    secret_key: str = Field(..., min_length=1, description="e.g. 'nw-prod-1:networker' or 'nw-prod-1:dd01'")
+    secret_value: str = Field(..., min_length=1)
+    category: str = Field(default="networker", description="networker | datadomain | cyberark | smtp | generic")
+    instance_id: str = Field(default="")
+    username: str = Field(default="")
+    cyberark_safe: str = Field(default="")
+    cyberark_object: str = Field(default="")
+
+
+class CyberArkLaunchTokenRequest(BaseModel):
+    username: str = Field(..., min_length=1)
+    target_instance: str = Field(default="")
+    ttl_seconds: int = Field(default=60, ge=15, le=300)
+
+
+class CyberArkVerifyRequest(BaseModel):
+    username: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1)
+
+
+class CyberArkRotateRequest(BaseModel):
+    target_type: str = Field(
+        default="smartworker_user",
+        description="'smartworker_user' | 'networker_credential' | 'datadomain_credential' | 'vault_secret'",
+    )
+    username: str = Field(default="", description="Username for smartworker_user or service account")
+    secret_key: str = Field(default="", description="Vault secret key when rotating a vaulted NetWorker/DD credential")
+    instance_id: str = Field(default="")
+    current_password: str | None = Field(default=None, description="Optional current password verification before rotating")
+    new_password: str = Field(..., min_length=8)
+    cyberark_safe: str = Field(default="")
+    cyberark_object: str = Field(default="")
+
+
+class CyberArkReconcileRequest(BaseModel):
+    username: str = Field(..., min_length=1)
+    new_password: str = Field(..., min_length=8)
+
+
+class CliExecuteRequest(BaseModel):
+    command_id: str = Field(..., description="Allowlisted NetWorker/DD CLI command ID (e.g. 'mminfo', 'jobquery', 'nsradmin-print')")
+    args: str = Field(default="", description="Command arguments (shell metacharacters strictly blocked)")
+    mock: bool | None = Field(default=None)
+
+
+class AlertConfigUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    smtp_host: str | None = None
+    smtp_port: int | None = Field(default=None, ge=1, le=65535)
+    use_starttls: bool | None = None
+    use_ssl: bool | None = None
+    smtp_username: str | None = None
+    from_addr: str | None = None
+    to_addrs: list[str] | None = None
+    subject_prefix: str | None = None
+    daily_once: bool | None = None
+    daily_digest_hour_utc: int | None = Field(default=None, ge=0, le=23)
+    only_send_on_genuine_failures: bool | None = None
+    suppress_false_positives: bool | None = None
+    include_critical_incidents: bool | None = None
+    include_critical_schedule_gaps: bool | None = None
+
+
+class TriggerAlertRequest(BaseModel):
+    dry_run: bool = Field(default=True, description="True previews exact email without SMTP send; False transmits over SMTP")
+    force: bool = Field(default=False, description="Send even if daily_once already sent today or alerts.enabled=false")
+    to_addrs_override: list[str] | None = Field(default=None)
+    mock: bool | None = Field(default=None)
+
+
 def _resolve_instance(manager: InstanceManager, instance_id: str | None) -> InstanceContext:
     try:
         return manager.get(instance_id)
@@ -116,6 +265,9 @@ def create_app(
     multi_mock: bool | None = None,
     self_check_interval_sec: float = 60.0,
     max_run_duration_sec: float = 900.0,
+    auth_enabled: bool | None = None,
+    auth_db_path: str | None = None,
+    cyberark_cpm_token: str | None = None,
 ) -> FastAPI:
     """Factory creating the multi-tenant FastAPI application."""
     env_cfg = config_path if config_path is not None else os.environ.get("SMARTWORKER_CONFIG") or None
@@ -143,6 +295,27 @@ def create_app(
     if multi_mock is None:
         raw_multi = os.environ.get("SMARTWORKER_MULTI_MOCK", "false").lower()
         multi_mock = raw_multi in ("1", "true", "yes", "on")
+
+    if auth_enabled is None:
+        raw_auth = os.environ.get("SMARTWORKER_AUTH_ENABLED", "false").lower()
+        auth_enabled = raw_auth in ("1", "true", "yes", "on")
+
+    resolved_auth_db = (
+        auth_db_path
+        or os.environ.get("SMARTWORKER_AUTH_DB")
+        or (str(Path(env_data_dir) / "auth_vault.db") if env_data_dir != ":memory:" else ":memory:")
+    )
+    resolved_cyberark_token = (
+        cyberark_cpm_token
+        if cyberark_cpm_token is not None
+        else os.environ.get("SMARTWORKER_CYBERARK_TOKEN", "")
+    )
+
+    auth_store = AuthVaultStore(resolved_auth_db)
+    auth_store.ensure_bootstrap_admin(
+        username="admin",
+        initial_password=os.environ.get("SMARTWORKER_ADMIN_PASSWORD") or None,
+    )
 
     manager = InstanceManager(
         data_dir=env_data_dir,
@@ -227,8 +400,60 @@ def create_app(
         ),
     )
     app.state.manager = manager
+    app.state.auth_store = auth_store
+    app.state.auth_enabled = bool(auth_enabled)
     # Backwards-compatible alias pointing to the default InstanceContext
     app.state.ctx = manager.get()
+
+    def _extract_token(request: Request) -> str | None:
+        auth_hdr = request.headers.get("authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            return auth_hdr[7:].strip()
+        return request.cookies.get("sw_session")
+
+    def _resolve_principal(request: Request) -> AuthenticatedPrincipal | None:
+        tok = _extract_token(request)
+        if tok:
+            return auth_store.resolve_session(tok)
+        if not auth_enabled:
+            return AuthenticatedPrincipal(
+                username="admin",
+                display_name="Local Admin (Auth Optional Mode)",
+                role="admin",
+                source="dev_default",
+            )
+        return None
+
+    def _require_perm(request: Request, permission: str) -> AuthenticatedPrincipal:
+        principal = _resolve_principal(request)
+        if principal is None:
+            raise HTTPException(status_code=401, detail="Authentication required. Sign in or launch via CyberArk.")
+        if not has_permission(principal.role, permission):
+            auth_store.audit(
+                principal.username,
+                principal.role,
+                "RBAC_DENIED",
+                permission,
+                "denied",
+                principal.source,
+                f"path={request.url.path}",
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied: role '{principal.role}' lacks '{permission}'.",
+            )
+        return principal
+
+    def _require_cyberark_or_admin(request: Request) -> AuthenticatedPrincipal:
+        hdr_token = request.headers.get("x-cyberark-token", "").strip()
+        if resolved_cyberark_token and hdr_token and hdr_token == resolved_cyberark_token:
+            return AuthenticatedPrincipal(
+                username="cyberark_cpm",
+                display_name="CyberArk PAM Connector",
+                role="admin",
+                source="cyberark",
+            )
+        return _require_perm(request, "cyberark:manage")
 
     app.add_middleware(
         CORSMiddleware,
@@ -244,6 +469,419 @@ def create_app(
     @app.get("/", include_in_schema=False)
     def serve_ui() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/login", include_in_schema=False)
+    def serve_login_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    # ---- Authentication & Session Endpoints ----
+
+    @app.post("/api/v1/auth/login", tags=["Auth & RBAC"])
+    def auth_login(req: LoginRequest, response: Response) -> dict[str, Any]:
+        ok, msg, token, principal = auth_store.authenticate(req.username, req.password, source="web")
+        if not ok or not token or not principal:
+            raise HTTPException(status_code=401, detail=msg)
+        response.set_cookie(
+            key="sw_session",
+            value=token,
+            httponly=True,
+            samesite="lax",
+            max_age=auth_store.session_ttl_hours * 3600,
+        )
+        return {
+            "authenticated": True,
+            "token": token,
+            "user": {
+                "username": principal.username,
+                "display_name": principal.display_name,
+                "role": principal.role,
+                "source": principal.source,
+                "must_change_password": principal.must_change_password,
+                "permissions": sorted(ROLE_PERMISSIONS.get(principal.role, set())),
+            },
+        }
+
+    @app.post("/api/v1/auth/logout", tags=["Auth & RBAC"])
+    def auth_logout(request: Request, response: Response) -> dict[str, Any]:
+        tok = _extract_token(request)
+        if tok:
+            auth_store.revoke_session(tok)
+        response.delete_cookie("sw_session")
+        return {"status": "logged_out"}
+
+    @app.get("/api/v1/auth/me", tags=["Auth & RBAC"])
+    def auth_me(request: Request) -> dict[str, Any]:
+        principal = _resolve_principal(request)
+        if principal is None:
+            return {
+                "authenticated": False,
+                "auth_enabled": bool(auth_enabled),
+                "user": None,
+                "valid_roles": list(VALID_ROLES),
+            }
+        return {
+            "authenticated": True,
+            "auth_enabled": bool(auth_enabled),
+            "vault_algorithm": auth_store.crypto.algorithm,
+            "valid_roles": list(VALID_ROLES),
+            "user": {
+                "username": principal.username,
+                "display_name": principal.display_name,
+                "role": principal.role,
+                "source": principal.source,
+                "must_change_password": principal.must_change_password,
+                "permissions": sorted(ROLE_PERMISSIONS.get(principal.role, set())),
+            },
+        }
+
+    @app.post("/api/v1/auth/change-password", tags=["Auth & RBAC"])
+    def auth_change_password(req: ChangePasswordRequest, request: Request) -> dict[str, Any]:
+        principal = _resolve_principal(request)
+        if principal is None or principal.source == "dev_default":
+            raise HTTPException(status_code=401, detail="Sign in first to change your password.")
+        ok, msg = auth_store.cyberark_verify_user_password(principal.username, req.current_password)
+        if not ok:
+            raise HTTPException(status_code=400, detail="Current password is incorrect.")
+        user = auth_store.set_user_password(
+            username=principal.username,
+            new_password=req.new_password,
+            actor=principal.username,
+            actor_role=principal.role,
+            source="web",
+            must_change_password=False,
+            action_name="PASSWORD_CHANGE",
+        )
+        return {"status": "password_changed", "user": user}
+
+    # ---- Admin User Management, Encrypted Vault & Audit Log ----
+
+    @app.get("/api/v1/admin/users", tags=["Admin & Vault"])
+    def admin_list_users(request: Request) -> dict[str, Any]:
+        _require_perm(request, "users:manage")
+        return {"users": auth_store.list_users(), "roles": list(VALID_ROLES)}
+
+    @app.post("/api/v1/admin/users", tags=["Admin & Vault"], status_code=201)
+    def admin_create_user(req: CreateUserRequest, request: Request) -> dict[str, Any]:
+        actor = _require_perm(request, "users:manage")
+        pwd = req.password or generate_strong_password(18)
+        try:
+            user = auth_store.create_user(
+                username=req.username,
+                password=pwd,
+                role=req.role,
+                display_name=req.display_name,
+                actor=actor.username,
+                actor_role=actor.role,
+                must_change_password=req.password is None,
+                cyberark_managed=req.cyberark_managed,
+                cyberark_safe=req.cyberark_safe,
+            )
+            return {
+                "status": "created",
+                "user": user,
+                "generated_password": pwd if req.password is None else None,
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/v1/admin/users/{username}", tags=["Admin & Vault"])
+    def admin_update_user(username: str, req: UpdateUserRequest, request: Request) -> dict[str, Any]:
+        actor = _require_perm(request, "users:manage")
+        try:
+            user = auth_store.update_user(
+                username=username,
+                role=req.role,
+                display_name=req.display_name,
+                disabled=req.disabled,
+                cyberark_managed=req.cyberark_managed,
+                cyberark_safe=req.cyberark_safe,
+                actor=actor.username,
+                actor_role=actor.role,
+            )
+            return {"status": "updated", "user": user}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/admin/users/{username}", tags=["Admin & Vault"])
+    def admin_delete_user(username: str, request: Request) -> dict[str, Any]:
+        actor = _require_perm(request, "users:manage")
+        try:
+            auth_store.delete_user(username, actor=actor.username, actor_role=actor.role)
+            return {"status": "deleted", "username": username}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/admin/users/{username}/unlock", tags=["Admin & Vault"])
+    def admin_unlock_user(username: str, request: Request) -> dict[str, Any]:
+        actor = _require_perm(request, "users:manage")
+        try:
+            user = auth_store.unlock_user(username, actor=actor.username, actor_role=actor.role)
+            return {"status": "unlocked", "user": user}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/admin/users/{username}/reset-password", tags=["Admin & Vault"])
+    def admin_reset_user_password(
+        username: str, req: AdminResetPasswordRequest, request: Request
+    ) -> dict[str, Any]:
+        actor = _require_perm(request, "users:manage")
+        pwd = req.new_password or generate_strong_password(18)
+        try:
+            user = auth_store.set_user_password(
+                username=username,
+                new_password=pwd,
+                actor=actor.username,
+                actor_role=actor.role,
+                must_change_password=True,
+                unlock=True,
+            )
+            return {
+                "status": "reset",
+                "user": user,
+                "generated_password": pwd if req.new_password is None else None,
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/admin/vault/secrets", tags=["Admin & Vault"])
+    def admin_list_vault_secrets(request: Request) -> dict[str, Any]:
+        _require_perm(request, "vault:manage")
+        return {
+            "encryption_algorithm": auth_store.crypto.algorithm,
+            "auth_db_path": auth_store.db_path,
+            "secrets": auth_store.list_vault_secrets_metadata(),
+            "breakglass_command": f"python3 -m smartworker reset-admin-password --auth-db {auth_store.db_path} --username admin",
+        }
+
+    @app.post("/api/v1/admin/vault/secrets", tags=["Admin & Vault"], status_code=201)
+    def admin_put_vault_secret(req: PutVaultSecretRequest, request: Request) -> dict[str, Any]:
+        actor = _require_perm(request, "vault:manage")
+        meta = auth_store.put_vault_secret(
+            secret_key=req.secret_key,
+            secret_value=req.secret_value,
+            category=req.category,
+            instance_id=req.instance_id,
+            username=req.username,
+            rotated_by=actor.username,
+            cyberark_safe=req.cyberark_safe,
+            cyberark_object=req.cyberark_object,
+            source="api",
+        )
+        return {"status": "encrypted_and_stored", "secret": meta}
+
+    @app.get("/api/v1/admin/audit-log", tags=["Admin & Vault"])
+    def admin_audit_log(request: Request, limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
+        _require_perm(request, "audit:read")
+        return {"entries": auth_store.list_audit_log(limit=limit)}
+
+    # ---- CyberArk PAM Integration (PSM Launch + CPM Verify / Rotate / Reconcile) ----
+
+    @app.post("/api/v1/cyberark/launch-token", tags=["CyberArk PAM"])
+    def cyberark_issue_launch(req: CyberArkLaunchTokenRequest, request: Request) -> dict[str, Any]:
+        """Issue a single-use short-lived launch token for CyberArk PSM / PVWA auto-login."""
+        actor = _require_cyberark_or_admin(request)
+        try:
+            return auth_store.issue_cyberark_launch_token(
+                username=req.username,
+                target_instance=req.target_instance,
+                ttl_seconds=req.ttl_seconds,
+                actor=actor.username,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/cyberark/launch", tags=["CyberArk PAM"])
+    def cyberark_redeem_launch(token: str = Query(...), response: Response = None) -> dict[str, Any]:
+        """Redeem a single-use CyberArk PSM launch token to establish an authenticated session."""
+        ok, msg, session_tok, principal, target_inst = auth_store.redeem_cyberark_launch_token(token)
+        if not ok or not session_tok or not principal:
+            raise HTTPException(status_code=401, detail=msg)
+        if response is not None:
+            response.set_cookie(
+                key="sw_session",
+                value=session_tok,
+                httponly=True,
+                samesite="lax",
+                max_age=auth_store.session_ttl_hours * 3600,
+            )
+        return {
+            "authenticated": True,
+            "source": "cyberark_psm",
+            "token": session_tok,
+            "target_instance": target_inst,
+            "user": {
+                "username": principal.username,
+                "display_name": principal.display_name,
+                "role": principal.role,
+                "permissions": sorted(ROLE_PERMISSIONS.get(principal.role, set())),
+            },
+        }
+
+    @app.post("/api/v1/cyberark/verify", tags=["CyberArk PAM"])
+    def cyberark_verify(req: CyberArkVerifyRequest, request: Request) -> dict[str, Any]:
+        """CyberArk CPM Verify verb: verify that vaulted password matches SmartWorker account."""
+        _require_cyberark_or_admin(request)
+        ok, msg = auth_store.cyberark_verify_user_password(req.username, req.password)
+        if not ok:
+            raise HTTPException(status_code=401, detail=msg)
+        return {"verified": True, "username": req.username, "message": msg}
+
+    @app.post("/api/v1/cyberark/rotate-password", tags=["CyberArk PAM"])
+    def cyberark_rotate_password(req: CyberArkRotateRequest, request: Request) -> dict[str, Any]:
+        """CyberArk CPM Change/Rotate verb: rotate SmartWorker account OR vaulted NetWorker/DD credentials live."""
+        actor = _require_cyberark_or_admin(request)
+        if req.target_type == "smartworker_user":
+            if not req.username:
+                raise HTTPException(status_code=400, detail="username is required for target_type='smartworker_user'")
+            if req.current_password:
+                ok, msg = auth_store.cyberark_verify_user_password(req.username, req.current_password)
+                if not ok:
+                    raise HTTPException(status_code=401, detail=f"Current password mismatch: {msg}")
+            try:
+                user = auth_store.set_user_password(
+                    username=req.username,
+                    new_password=req.new_password,
+                    actor=actor.username,
+                    actor_role="admin",
+                    source="cyberark",
+                    must_change_password=False,
+                    unlock=True,
+                    action_name="CYBERARK_CPM_ROTATE_USER",
+                )
+                return {"status": "rotated", "target_type": "smartworker_user", "user": user}
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        # Rotate vaulted NetWorker / Data Domain / generic service credential in encrypted SQLite vault
+        skey = req.secret_key or f"{req.instance_id or manager.default_instance_id}:{req.target_type}"
+        meta = auth_store.put_vault_secret(
+            secret_key=skey,
+            secret_value=req.new_password,
+            category=req.target_type.replace("_credential", ""),
+            instance_id=req.instance_id or manager.default_instance_id,
+            username=req.username,
+            rotated_by=actor.username,
+            cyberark_safe=req.cyberark_safe,
+            cyberark_object=req.cyberark_object,
+            source="cyberark",
+        )
+        return {"status": "rotated", "target_type": req.target_type, "secret": meta}
+
+    @app.post("/api/v1/cyberark/reconcile", tags=["CyberArk PAM"])
+    def cyberark_reconcile(req: CyberArkReconcileRequest, request: Request) -> dict[str, Any]:
+        """CyberArk CPM Reconcile verb: unlock & synchronize an out-of-sync SmartWorker account."""
+        actor = _require_cyberark_or_admin(request)
+        try:
+            user = auth_store.set_user_password(
+                username=req.username,
+                new_password=req.new_password,
+                actor=actor.username,
+                actor_role="admin",
+                source="cyberark",
+                must_change_password=False,
+                unlock=True,
+                action_name="CYBERARK_CPM_RECONCILE",
+            )
+            return {"status": "reconciled", "user": user}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/cyberark/psm-connector", tags=["CyberArk PAM"])
+    def cyberark_psm_connector_guide(request: Request) -> dict[str, Any]:
+        """Return CyberArk PSM WebForm Dispatcher field IDs and CPM REST plugin endpoints."""
+        _require_perm(request, "cyberark:manage")
+        return {
+            "psm_webform_dispatcher": {
+                "logon_url": "/login",
+                "username_selector": "login-username",
+                "password_selector": "login-password",
+                "submit_selector": "btn-login-submit",
+                "webform_fields": [
+                    "login-username>{Username}(searchby=id)",
+                    "login-password>{Password}(searchby=id)",
+                    "btn-login-submit>(Button)(searchby=id)",
+                ],
+            },
+            "psm_token_launch": {
+                "issue_endpoint": "POST /api/v1/cyberark/launch-token (Header: X-CyberArk-Token)",
+                "launch_url_template": "/?cyberark_token=<launch_token>&instance=<instance_id>",
+            },
+            "cpm_rest_plugin_endpoints": {
+                "verify": "POST /api/v1/cyberark/verify",
+                "change_rotate": "POST /api/v1/cyberark/rotate-password",
+                "reconcile": "POST /api/v1/cyberark/reconcile",
+                "auth_header": "X-CyberArk-Token: <SMARTWORKER_CYBERARK_TOKEN>",
+            },
+        }
+
+    # ---- Role-Gated Direct NetWorker & Data Domain CLI Wrapper ----
+
+    @app.get("/api/v1/cli/commands", tags=["Direct CLI Wrapper"])
+    def list_wrapped_cli_commands(request: Request) -> dict[str, Any]:
+        principal = _require_perm(request, "cli:viewer")
+        return {
+            "role": principal.role,
+            "commands": list_cli_commands_for_role(principal.role),
+        }
+
+    @app.post("/api/v1/instances/{instance_id}/cli/execute", tags=["Direct CLI Wrapper"])
+    def execute_instance_cli(
+        instance_id: str,
+        req: CliExecuteRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        principal = _require_perm(request, "cli:viewer")
+        ctx = _resolve_instance(manager, instance_id)
+        try:
+            res = ctx.execute_cli_command(
+                command_id=req.command_id,
+                args=req.args,
+                caller_role=principal.role,
+                mock=req.mock,
+            )
+            auth_store.audit(
+                principal.username,
+                principal.role,
+                f"CLI_EXEC:{req.command_id}",
+                f"{instance_id}:{req.args[:120]}",
+                "success" if res["ok"] else "failure",
+                principal.source,
+                f"exit={res['exit_code']}, ms={res['duration_ms']}",
+            )
+            return res
+        except PermissionError as exc:
+            auth_store.audit(
+                principal.username,
+                principal.role,
+                f"CLI_DENIED:{req.command_id}",
+                f"{instance_id}:{req.args[:120]}",
+                "denied",
+                principal.source,
+                str(exc),
+            )
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/v1/cli/execute", tags=["Direct CLI Wrapper"])
+    def execute_default_cli(
+        req: CliExecuteRequest,
+        request: Request,
+        instance: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return execute_instance_cli(_resolve_instance(manager, instance).instance_id, req, request)
 
     # ---- Fleet-Wide System & Observability Endpoints ----
 
@@ -264,14 +902,16 @@ def create_app(
     # ---- Multi-Tenant Instance Management Endpoints ----
 
     @app.get("/api/v1/instances", tags=["Instances"])
-    def list_instances() -> dict[str, Any]:
+    def list_instances(request: Request) -> dict[str, Any]:
+        _require_perm(request, "dashboard:read")
         return {
             "default_instance": manager.default_instance_id,
             "instances": [c.summary_dict() for c in manager.list_instances()],
         }
 
     @app.post("/api/v1/instances", tags=["Instances"], status_code=201)
-    def create_instance(req: CreateInstanceRequest) -> dict[str, Any]:
+    def create_instance(req: CreateInstanceRequest, request: Request) -> dict[str, Any]:
+        actor = _require_perm(request, "instances:manage")
         try:
             ctx = manager.create_instance(
                 instance_id=req.instance_id,
@@ -286,14 +926,17 @@ def create_app(
                 target_eligible_max_pct=req.target_eligible_max_pct,
                 target_max_after_move_pct=req.target_max_after_move_pct,
             )
+            auth_store.audit(actor.username, actor.role, "INSTANCE_CREATE", req.instance_id, "success", actor.source)
             return {"status": "created", "instance": ctx.summary_dict()}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/v1/instances/{instance_id}", tags=["Instances"])
-    def delete_instance(instance_id: str) -> dict[str, Any]:
+    def delete_instance(instance_id: str, request: Request) -> dict[str, Any]:
+        actor = _require_perm(request, "instances:manage")
         try:
             manager.remove(instance_id)
+            auth_store.audit(actor.username, actor.role, "INSTANCE_DELETE", instance_id, "success", actor.source)
             return {"status": "deleted", "instance_id": instance_id}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -301,8 +944,9 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/runs/all", tags=["Runs"])
-    def trigger_run_all_instances(req: TriggerRunRequest) -> dict[str, Any]:
+    def trigger_run_all_instances(req: TriggerRunRequest, request: Request) -> dict[str, Any]:
         """Execute a Dry-Run or Apply run across EVERY registered NetWorker instance."""
+        _require_perm(request, "runs:apply" if req.apply else "runs:dry_run")
         results: dict[str, Any] = {}
         for ctx in manager.list_instances():
             try:
@@ -325,18 +969,23 @@ def create_app(
     # ---- Instance-Scoped Endpoints ----
 
     @app.get("/api/v1/instances/{instance_id}/config", tags=["Instances"])
-    def get_instance_config(instance_id: str) -> dict[str, Any]:
+    def get_instance_config(instance_id: str, request: Request) -> dict[str, Any]:
+        _require_perm(request, "dashboard:read")
         return _resolve_instance(manager, instance_id).get_sanitized_config()
 
     @app.get("/api/v1/instances/{instance_id}/state", tags=["Instances"])
-    def get_instance_state(instance_id: str, limit: int = Query(default=20, ge=1, le=200)) -> dict[str, Any]:
+    def get_instance_state(
+        instance_id: str, request: Request, limit: int = Query(default=20, ge=1, le=200)
+    ) -> dict[str, Any]:
+        _require_perm(request, "dashboard:read")
         return _resolve_instance(manager, instance_id).get_state_snapshot(limit=limit)
 
     @app.post("/api/v1/instances/{instance_id}/runs", tags=["Instances"])
-    def trigger_instance_run(instance_id: str, req: TriggerRunRequest) -> dict[str, Any]:
+    def trigger_instance_run(instance_id: str, req: TriggerRunRequest, request: Request) -> dict[str, Any]:
+        actor = _require_perm(request, "runs:apply" if req.apply else "runs:dry_run")
         ctx = _resolve_instance(manager, instance_id)
         try:
-            return ctx.execute_run(
+            res = ctx.execute_run(
                 apply=req.apply,
                 force=req.force,
                 mock=req.mock,
@@ -344,42 +993,56 @@ def create_app(
                 overrides=req.overrides,
                 include_text_report=req.include_text_report,
             )
+            if req.apply:
+                auth_store.audit(actor.username, actor.role, "PIPELINE_APPLY", instance_id, "success", actor.source, f"run_id={res.get('run_id')}")
+            return res
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.get("/api/v1/instances/{instance_id}/runs", tags=["Instances"])
-    def list_instance_runs(instance_id: str, limit: int = Query(default=20, ge=1, le=200)) -> dict[str, Any]:
+    def list_instance_runs(
+        instance_id: str, request: Request, limit: int = Query(default=20, ge=1, le=200)
+    ) -> dict[str, Any]:
+        _require_perm(request, "dashboard:read")
         snap = _resolve_instance(manager, instance_id).get_state_snapshot(limit=limit)
         return {"instance_id": instance_id, "runs": snap["recent_runs"]}
 
     @app.get("/api/v1/instances/{instance_id}/runs/{run_id}", tags=["Instances"])
-    def get_instance_run(instance_id: str, run_id: str) -> dict[str, Any]:
+    def get_instance_run(instance_id: str, run_id: str, request: Request) -> dict[str, Any]:
+        _require_perm(request, "dashboard:read")
         report = _resolve_instance(manager, instance_id).get_run_by_id(run_id)
         if report is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found on instance '{instance_id}'")
         return report
 
     @app.get("/api/v1/instances/{instance_id}/metrics", tags=["Instances"])
-    def get_instance_metrics(instance_id: str) -> dict[str, Any]:
+    def get_instance_metrics(instance_id: str, request: Request) -> dict[str, Any]:
+        _require_perm(request, "dashboard:read")
         ctx = _resolve_instance(manager, instance_id)
         data = ctx.metrics.snapshot_json()
         data["instance_id"] = ctx.instance_id
         return data
 
     @app.post("/api/v1/instances/{instance_id}/self-check", tags=["Instances"])
-    def run_instance_self_check(instance_id: str) -> dict[str, Any]:
+    def run_instance_self_check(instance_id: str, request: Request) -> dict[str, Any]:
+        _require_perm(request, "dashboard:read")
         return _resolve_instance(manager, instance_id).perform_self_check()
 
     @app.post("/api/v1/instances/{instance_id}/self-heal/reinit-db", tags=["Instances"])
-    def reinit_instance_db(instance_id: str) -> dict[str, Any]:
+    def reinit_instance_db(instance_id: str, request: Request) -> dict[str, Any]:
+        _require_perm(request, "runs:apply")
         return _resolve_instance(manager, instance_id).force_reinit_db_and_resync()
 
     @app.post("/api/v1/instances/{instance_id}/mock/reset", tags=["Simulator"])
-    def reset_instance_mock(instance_id: str, scenario: str = Query(default="default")) -> dict[str, Any]:
+    def reset_instance_mock(
+        instance_id: str, request: Request, scenario: str = Query(default="default")
+    ) -> dict[str, Any]:
+        _require_perm(request, "dashboard:read")
         return _resolve_instance(manager, instance_id).reset_mock(scenario=scenario)
 
     @app.post("/api/v1/instances/{instance_id}/mock/corrupt-db", tags=["Simulator"])
-    def corrupt_instance_mock_db(instance_id: str) -> dict[str, Any]:
+    def corrupt_instance_mock_db(instance_id: str, request: Request) -> dict[str, Any]:
+        _require_perm(request, "runs:apply")
         ctx = _resolve_instance(manager, instance_id)
         try:
             return ctx.simulate_db_corruption_mock_only()
@@ -388,57 +1051,256 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/v1/instances/{instance_id}/schedules/audit", tags=["Schedules"])
+    def audit_instance_schedules(
+        instance_id: str,
+        request: Request,
+        mock: bool | None = Query(default=None),
+        min_full_backups_retained: int | None = Query(default=None, ge=1, le=12),
+    ) -> dict[str, Any]:
+        """Scan NetWorker schedules for overlapping conflicts, merge blueprints, and retention/coverage gaps."""
+        _require_perm(request, "schedules:audit")
+        return _resolve_instance(manager, instance_id).run_schedule_audit(
+            mock=mock,
+            min_full_backups_retained=min_full_backups_retained,
+        )
+
+    @app.post("/api/v1/instances/{instance_id}/schedules/orchestrate", tags=["Schedules"])
+    def orchestrate_instance_schedules(
+        instance_id: str,
+        req: OrchestrateSchedulesRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        """Single-click orchestration to apply a merge blueprint, fix a gap, or remediate all schedule issues."""
+        actor = _require_perm(request, "schedules:orchestrate" if req.apply else "schedules:audit")
+        ctx = _resolve_instance(manager, instance_id)
+        try:
+            res = ctx.orchestrate_schedule_changes(
+                action=req.action,
+                target_id=req.target_id,
+                apply=req.apply,
+                mock=req.mock,
+            )
+            if req.apply:
+                auth_store.audit(
+                    actor.username,
+                    actor.role,
+                    f"SCHEDULE_ORCHESTRATE:{req.action}",
+                    f"{instance_id}:{req.target_id or 'all'}",
+                    "success" if res["all_ok"] else "failure",
+                    actor.source,
+                    f"changes={res['changes_count']}, post_conflicts={res['post_audit']['conflicts_count']}, post_gaps={res['post_audit']['gaps_count']}",
+                )
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/instances/{instance_id}/onboarding/plan", tags=["Onboarding"])
+    def plan_instance_onboarding(
+        instance_id: str,
+        req: OnboardingApiRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        """Preview a smart, conflict-free, recovery-guaranteed onboarding plan from desired recovery days."""
+        _require_perm(request, "onboarding:plan")
+        return _resolve_instance(manager, instance_id).plan_or_provision_onboarding(
+            req=req, apply=False, mock=req.mock
+        )
+
+    @app.post("/api/v1/instances/{instance_id}/onboarding/provision", tags=["Onboarding"])
+    def provision_instance_onboarding(
+        instance_id: str,
+        req: OnboardingApiRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        """1-click provision a new client with auto-computed >=2 full retention, conflict-free window & DD placement."""
+        actor = _require_perm(request, "onboarding:provision")
+        res = _resolve_instance(manager, instance_id).plan_or_provision_onboarding(
+            req=req, apply=True, mock=req.mock
+        )
+        auth_store.audit(
+            actor.username,
+            actor.role,
+            "ONBOARD_CLIENT",
+            f"{instance_id}:{req.client}",
+            "success" if res["change"]["ok"] else "failure",
+            actor.source,
+            f"requested={req.desired_recovery_days}d -> ret={res['plan']['effective_retention_days']}d on {res['plan']['selected_dd']}",
+        )
+        return res
+
+    # ---- Genuine Backup Failure Email Alerting Endpoints ----
+
+    @app.get("/api/v1/instances/{instance_id}/alerts/config", tags=["Email Alerts"])
+    def get_instance_alert_config(instance_id: str, request: Request) -> dict[str, Any]:
+        _require_perm(request, "dashboard:read")
+        ctx = _resolve_instance(manager, instance_id)
+        return {"instance_id": instance_id, "alerts": ctx.get_sanitized_config()["alerts"]}
+
+    @app.put("/api/v1/instances/{instance_id}/alerts/config", tags=["Email Alerts"])
+    def update_instance_alert_config(
+        instance_id: str, req: AlertConfigUpdateRequest, request: Request
+    ) -> dict[str, Any]:
+        actor = _require_perm(request, "users:manage")
+        ctx = _resolve_instance(manager, instance_id)
+        updated = ctx.update_alert_config(req.model_dump(exclude_none=True))
+        auth_store.audit(
+            actor.username,
+            actor.role,
+            "ALERTS_CONFIG_UPDATE",
+            instance_id,
+            "success",
+            actor.source,
+            f"enabled={updated['enabled']}, recipients={len(updated['to_addrs'])}",
+        )
+        return {"instance_id": instance_id, "alerts": updated}
+
+    @app.post("/api/v1/instances/{instance_id}/alerts/send", tags=["Email Alerts"])
+    def trigger_instance_alert(
+        instance_id: str, req: TriggerAlertRequest, request: Request
+    ) -> dict[str, Any]:
+        """Preview (`dry_run=true`) or send a daily genuine-backup-failure email alert to schedule watchers."""
+        actor = _require_perm(request, "dashboard:read" if req.dry_run else "schedules:orchestrate")
+        ctx = _resolve_instance(manager, instance_id)
+        vault_smtp_pwd = auth_store.get_vault_secret_plaintext(f"{instance_id}:smtp")
+        res = ctx.evaluate_and_send_alert(
+            dry_run=req.dry_run,
+            force=req.force,
+            to_addrs_override=req.to_addrs_override,
+            mock=req.mock,
+            smtp_password_override=vault_smtp_pwd,
+        )
+        if not req.dry_run:
+            auth_store.audit(
+                actor.username,
+                actor.role,
+                "ALERTS_SEND",
+                instance_id,
+                "success" if res["evaluation"]["send_ok"] else "failure",
+                actor.source,
+                res["evaluation"]["send_message"],
+            )
+        return res
+
     # ---- Backwards-Compatible Default-Instance Endpoints (optional `?instance=<id>`) ----
 
     @app.get("/api/v1/config", tags=["Configuration"])
-    def get_config(instance: str | None = Query(default=None)) -> dict[str, Any]:
-        return _resolve_instance(manager, instance).get_sanitized_config()
+    def get_config(request: Request, instance: str | None = Query(default=None)) -> dict[str, Any]:
+        return get_instance_config(_resolve_instance(manager, instance).instance_id, request)
 
     @app.get("/api/v1/state", tags=["State"])
     def get_state(
+        request: Request,
         limit: int = Query(default=20, ge=1, le=200),
         instance: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        return _resolve_instance(manager, instance).get_state_snapshot(limit=limit)
+        return get_instance_state(_resolve_instance(manager, instance).instance_id, request, limit=limit)
 
     @app.post("/api/v1/runs", tags=["Runs"])
-    def trigger_run(req: TriggerRunRequest, instance: str | None = Query(default=None)) -> dict[str, Any]:
-        return trigger_instance_run(_resolve_instance(manager, instance).instance_id, req)
+    def trigger_run(
+        req: TriggerRunRequest, request: Request, instance: str | None = Query(default=None)
+    ) -> dict[str, Any]:
+        return trigger_instance_run(_resolve_instance(manager, instance).instance_id, req, request)
 
     @app.get("/api/v1/runs", tags=["Runs"])
     def list_runs(
+        request: Request,
         limit: int = Query(default=20, ge=1, le=200),
         instance: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        snap = _resolve_instance(manager, instance).get_state_snapshot(limit=limit)
-        return {"instance_id": snap["instance_id"], "runs": snap["recent_runs"]}
+        return list_instance_runs(_resolve_instance(manager, instance).instance_id, request, limit=limit)
 
     @app.get("/api/v1/runs/{run_id}", tags=["Runs"])
-    def get_run(run_id: str, instance: str | None = Query(default=None)) -> dict[str, Any]:
-        return get_instance_run(_resolve_instance(manager, instance).instance_id, run_id)
+    def get_run(
+        run_id: str, request: Request, instance: str | None = Query(default=None)
+    ) -> dict[str, Any]:
+        return get_instance_run(_resolve_instance(manager, instance).instance_id, run_id, request)
+
+    @app.get("/api/v1/schedules/audit", tags=["Schedules"])
+    def audit_schedules_default(
+        request: Request,
+        instance: str | None = Query(default=None),
+        mock: bool | None = Query(default=None),
+        min_full_backups_retained: int | None = Query(default=None, ge=1, le=12),
+    ) -> dict[str, Any]:
+        return audit_instance_schedules(
+            _resolve_instance(manager, instance).instance_id,
+            request,
+            mock=mock,
+            min_full_backups_retained=min_full_backups_retained,
+        )
+
+    @app.post("/api/v1/schedules/orchestrate", tags=["Schedules"])
+    def orchestrate_schedules_default(
+        req: OrchestrateSchedulesRequest,
+        request: Request,
+        instance: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return orchestrate_instance_schedules(_resolve_instance(manager, instance).instance_id, req, request)
+
+    @app.post("/api/v1/onboarding/plan", tags=["Onboarding"])
+    def plan_onboarding_default(
+        req: OnboardingApiRequest,
+        request: Request,
+        instance: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return plan_instance_onboarding(_resolve_instance(manager, instance).instance_id, req, request)
+
+    @app.post("/api/v1/onboarding/provision", tags=["Onboarding"])
+    def provision_onboarding_default(
+        req: OnboardingApiRequest,
+        request: Request,
+        instance: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return provision_instance_onboarding(_resolve_instance(manager, instance).instance_id, req, request)
+
+    @app.get("/api/v1/alerts/config", tags=["Email Alerts"])
+    def get_alert_config_default(
+        request: Request, instance: str | None = Query(default=None)
+    ) -> dict[str, Any]:
+        return get_instance_alert_config(_resolve_instance(manager, instance).instance_id, request)
+
+    @app.put("/api/v1/alerts/config", tags=["Email Alerts"])
+    def update_alert_config_default(
+        req: AlertConfigUpdateRequest,
+        request: Request,
+        instance: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return update_instance_alert_config(_resolve_instance(manager, instance).instance_id, req, request)
+
+    @app.post("/api/v1/alerts/send", tags=["Email Alerts"])
+    def trigger_alert_default(
+        req: TriggerAlertRequest,
+        request: Request,
+        instance: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return trigger_instance_alert(_resolve_instance(manager, instance).instance_id, req, request)
 
     @app.get("/api/v1/metrics", tags=["Self-Health & Observability"])
-    def json_metrics(instance: str | None = Query(default=None)) -> dict[str, Any]:
-        return get_instance_metrics(_resolve_instance(manager, instance).instance_id)
+    def json_metrics(request: Request, instance: str | None = Query(default=None)) -> dict[str, Any]:
+        return get_instance_metrics(_resolve_instance(manager, instance).instance_id, request)
 
     @app.post("/api/v1/self-check", tags=["Self-Health & Observability"])
-    def run_self_check(instance: str | None = Query(default=None)) -> dict[str, Any]:
-        return _resolve_instance(manager, instance).perform_self_check()
+    def run_self_check(request: Request, instance: str | None = Query(default=None)) -> dict[str, Any]:
+        return run_instance_self_check(_resolve_instance(manager, instance).instance_id, request)
 
     @app.post("/api/v1/self-heal/reinit-db", tags=["Self-Health & Observability"])
-    def reinit_db(instance: str | None = Query(default=None)) -> dict[str, Any]:
-        return _resolve_instance(manager, instance).force_reinit_db_and_resync()
+    def reinit_db(request: Request, instance: str | None = Query(default=None)) -> dict[str, Any]:
+        return reinit_instance_db(_resolve_instance(manager, instance).instance_id, request)
 
     @app.post("/api/v1/mock/reset", tags=["Simulator"])
     def reset_mock(
+        request: Request,
         scenario: str = Query(default="default"),
         instance: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        return _resolve_instance(manager, instance).reset_mock(scenario=scenario)
+        return reset_instance_mock(_resolve_instance(manager, instance).instance_id, request, scenario=scenario)
 
     @app.post("/api/v1/mock/corrupt-db", tags=["Simulator"])
-    def simulate_corrupt_db(instance: str | None = Query(default=None)) -> dict[str, Any]:
-        return corrupt_instance_mock_db(_resolve_instance(manager, instance).instance_id)
+    def simulate_corrupt_db(request: Request, instance: str | None = Query(default=None)) -> dict[str, Any]:
+        return corrupt_instance_mock_db(_resolve_instance(manager, instance).instance_id, request)
 
     return app
 

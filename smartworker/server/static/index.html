@@ -26,6 +26,12 @@
           <span id="health-dot" class="health-dot"></span>
           <span id="health-label">Connecting...</span>
         </div>
+        <div id="user-chip" class="health-chip" title="Current authenticated user and RBAC role">
+          <span id="user-label">admin (admin)</span>
+        </div>
+        <button id="btn-auth-open" class="btn btn-secondary btn-sm" type="button">
+          Sign In / Switch User
+        </button>
         <button id="btn-reset-mock" class="btn btn-secondary btn-sm" type="button" title="Reset in-memory mock simulator state">
           Reset Mock
         </button>
@@ -117,6 +123,15 @@
         <button class="tab-btn" role="tab" data-tab="tab-growth" id="tab-btn-growth">
           Growth Anomalies <span id="count-growth" class="tab-count">0</span>
         </button>
+        <button class="tab-btn" role="tab" data-tab="tab-schedules" id="tab-btn-schedules">
+          Schedule Audit &amp; Onboarding <span id="count-schedules" class="tab-count">0</span>
+        </button>
+        <button class="tab-btn" role="tab" data-tab="tab-cli" id="tab-btn-cli">
+          Direct CLI Console
+        </button>
+        <button class="tab-btn" role="tab" data-tab="tab-admin" id="tab-btn-admin">
+          Admin, CyberArk &amp; Alerts
+        </button>
         <button class="tab-btn" role="tab" data-tab="tab-state" id="tab-btn-state">
           SQLite State &amp; History <span id="count-state" class="tab-count">0</span>
         </button>
@@ -159,7 +174,7 @@
       <div id="tab-retry" class="tab-panel">
         <div class="tier-head">
           <h3>Failed NetWorker Job Classification</h3>
-          <span>Credential &amp; auth failures are strictly blocked from retry to prevent account lockout</span>
+          <span>Credential &amp; auth failures are blocked; schedule-overlap false positives are suppressed &amp; correlated</span>
         </div>
         <div id="retry-content"></div>
       </div>
@@ -171,6 +186,217 @@
           <span>Linear steady growth is ignored; step-jumps and dedup collapses trigger targeted drill-down</span>
         </div>
         <div id="growth-content"></div>
+      </div>
+
+      <!-- Tab 3b: Schedule Audit, 1-Click Orchestration & Smart Client Onboarding -->
+      <div id="tab-schedules" class="tab-panel">
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Smart Client Onboarding (Specify Recovery Days Only)</h3>
+            <span>Just enter how many days to recover — SmartWorker auto-computes &ge;2 Full retention, healthiest DD/pool &amp; conflict-free windows</span>
+          </div>
+          <div class="control-row" style="background:var(--surface-muted);border:1px solid var(--border);border-radius:var(--radius-sm);padding:14px;margin-bottom:12px;">
+            <div class="control-group">
+              <div class="field">
+                <label for="onb-client">New Client / VM</label>
+                <input id="onb-client" type="text" placeholder="erp-new-02.corp.local" style="width:190px;" />
+              </div>
+              <div class="field">
+                <label for="onb-days">Recovery Days to Keep</label>
+                <input id="onb-days" type="number" min="1" max="3650" value="7" style="width:95px;" />
+              </div>
+              <div class="field">
+                <label for="onb-saveset">Saveset Scope</label>
+                <input id="onb-saveset" type="text" value="/data" style="width:130px;" />
+              </div>
+              <div class="field">
+                <label for="onb-workload">Workload</label>
+                <select id="onb-workload" style="width:130px;">
+                  <option value="filesystem">Filesystem</option>
+                  <option value="vmware">VMware VM</option>
+                  <option value="database">Database (RMAN/DB)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="onb-gib">Est. Full GiB</label>
+                <input id="onb-gib" type="number" min="10" max="500000" value="500" style="width:95px;" />
+              </div>
+              <div class="field">
+                <label for="onb-hourly">Hourly RPO?</label>
+                <select id="onb-hourly" style="width:120px;">
+                  <option value="false">Daily + Weekly</option>
+                  <option value="true">+ Hourly (Auto Blackout)</option>
+                </select>
+              </div>
+            </div>
+            <div class="actions">
+              <button id="btn-onb-plan" class="btn btn-secondary btn-sm" type="button">Preview Smart Plan</button>
+              <button id="btn-onb-provision" class="btn btn-primary btn-sm" type="button">1-Click Provision</button>
+            </div>
+          </div>
+          <div id="onboarding-result"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Coverage &amp; Retention Gaps (&ge; 2 Full Backups Rule)</h3>
+            <div class="self-actions">
+              <button id="btn-orchestrate-all" class="btn btn-primary btn-sm" type="button">
+                1-Click Orchestrate All Schedule Fixes
+              </button>
+            </div>
+          </div>
+          <div id="schedule-gaps-content"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Overlapping Schedule Conflicts &amp; False-Positive Failures</h3>
+            <span>Detects Hourly / Daily / Weekly / Monthly collisions causing "already running" or lock failures</span>
+          </div>
+          <div id="schedule-conflicts-content"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Suggested Consolidated Schedule Merge Blueprints</h3>
+            <span>Click "1-Click Apply Merge" on any card to consolidate workflows &amp; add hourly blackouts</span>
+          </div>
+          <div id="schedule-merges-content"></div>
+        </div>
+      </div>
+
+      <!-- Tab 3c: Role-Gated Direct NetWorker & Data Domain CLI Console -->
+      <div id="tab-cli" class="tab-panel">
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Direct NetWorker &amp; Data Domain CLI Wrapper (Least-Privilege RBAC)</h3>
+            <span>Operate NetWorker CLI without direct SSH/NMC root access — strict allowlist, zero shell injection, full audit log</span>
+          </div>
+          <div id="cli-presets" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;"></div>
+          <div class="control-row" style="background:var(--surface-muted);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px;margin-bottom:12px;">
+            <div class="control-group" style="flex:1;">
+              <div class="field">
+                <label for="cli-cmd-select">Command</label>
+                <select id="cli-cmd-select" style="width:190px;"></select>
+              </div>
+              <div class="field" style="flex:1;min-width:260px;">
+                <label for="cli-args-input">Arguments (Shell metacharacters blocked)</label>
+                <input id="cli-args-input" type="text" placeholder="-avot -t 'last week'" style="width:100%;" />
+              </div>
+            </div>
+            <div class="actions">
+              <button id="btn-cli-run" class="btn btn-primary btn-sm" type="button">Run Wrapped CLI</button>
+            </div>
+          </div>
+          <div id="cli-meta" class="mono" style="font-size:12px;color:var(--ink-subtle);margin-bottom:6px;">Select a command preset or enter arguments to query NetWorker/Data Domain directly.</div>
+          <pre id="cli-output" class="json-viewer" style="min-height:180px;">Ready.</pre>
+        </div>
+      </div>
+
+      <!-- Tab 3d: Admin — RBAC Users, Encrypted Vault, CyberArk PAM & Genuine-Failure Email Alerts -->
+      <div id="tab-admin" class="tab-panel">
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Genuine Backup Failure Email Alerts (Daily Digest to Schedule Watchers)</h3>
+            <span>Automatically suppresses schedule-conflict false positives so admins only get paged for genuine backup failures</span>
+          </div>
+          <div class="control-row" style="background:var(--surface-muted);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px;margin-bottom:12px;">
+            <div class="control-group">
+              <div class="field">
+                <label for="alert-enabled">Alerts Enabled</label>
+                <select id="alert-enabled" style="width:110px;">
+                  <option value="true">Enabled</option>
+                  <option value="false">Disabled</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="alert-smtp-host">SMTP Host</label>
+                <input id="alert-smtp-host" type="text" value="smtp.corp.local" style="width:160px;" />
+              </div>
+              <div class="field">
+                <label for="alert-smtp-port">Port</label>
+                <input id="alert-smtp-port" type="number" value="587" style="width:80px;" />
+              </div>
+              <div class="field">
+                <label for="alert-to">Admin / Schedule Watcher Emails (comma-separated)</label>
+                <input id="alert-to" type="text" placeholder="backup-admin@corp.local, ops-lead@corp.local" style="width:280px;" />
+              </div>
+              <div class="field">
+                <label for="alert-suppress-fp">Suppress False-Positives</label>
+                <select id="alert-suppress-fp" style="width:120px;">
+                  <option value="true">Yes (Genuine Only)</option>
+                  <option value="false">No (Send All)</option>
+                </select>
+              </div>
+            </div>
+            <div class="actions">
+              <button id="btn-alert-save" class="btn btn-secondary btn-sm" type="button">Save Alert Config</button>
+              <button id="btn-alert-preview" class="btn btn-primary btn-sm" type="button">Preview Daily Alert Email</button>
+            </div>
+          </div>
+          <div id="alert-preview-box"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>RBAC Users &amp; Least-Privilege Access (Skip Direct NetWorker Admin Access)</h3>
+            <span>Create scoped team logins (`viewer`, `operator`, `senior_operator`, `admin`) + CyberArk-managed accounts</span>
+          </div>
+          <div class="control-row" style="background:var(--surface-muted);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px;margin-bottom:12px;">
+            <div class="control-group">
+              <div class="field">
+                <label for="new-user-name">Username</label>
+                <input id="new-user-name" type="text" placeholder="ops_alice" style="width:140px;" />
+              </div>
+              <div class="field">
+                <label for="new-user-display">Display Name</label>
+                <input id="new-user-display" type="text" placeholder="Alice (Daily Ops)" style="width:160px;" />
+              </div>
+              <div class="field">
+                <label for="new-user-role">RBAC Role</label>
+                <select id="new-user-role" style="width:155px;">
+                  <option value="viewer">viewer (Read-Only)</option>
+                  <option value="operator" selected>operator (Daily Ops)</option>
+                  <option value="senior_operator">senior_operator (Capacity)</option>
+                  <option value="admin">admin (Full Admin)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="new-user-pass">Password (blank = auto-generate)</label>
+                <input id="new-user-pass" type="password" placeholder="Auto strong 18-char" style="width:170px;" />
+              </div>
+              <div class="field">
+                <label for="new-user-ca">CyberArk Managed?</label>
+                <select id="new-user-ca" style="width:110px;">
+                  <option value="false">Local</option>
+                  <option value="true">CyberArk PAM</option>
+                </select>
+              </div>
+            </div>
+            <div class="actions">
+              <button id="btn-create-user" class="btn btn-primary btn-sm" type="button">+ Create User</button>
+            </div>
+          </div>
+          <div id="admin-users-banner"></div>
+          <div id="admin-users-table"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Encrypted Credential Vault, CyberArk PAM Launch/Rotation &amp; Local Break-Glass Recovery</h3>
+            <button id="btn-cyberark-test-launch" class="btn btn-secondary btn-sm" type="button">Generate CyberArk PSM Launch Link</button>
+          </div>
+          <div id="admin-vault-box"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Immutable Security &amp; Operations Audit Log</h3>
+            <button id="btn-refresh-admin" class="btn btn-secondary btn-sm" type="button">Refresh Admin &amp; Audit</button>
+          </div>
+          <div id="admin-audit-table"></div>
+        </div>
       </div>
 
       <!-- Tab 4: SQLite State & History -->
@@ -292,6 +518,30 @@
       <div class="modal-actions">
         <button id="btn-add-inst-cancel" class="btn btn-secondary" type="button">Cancel</button>
         <button id="btn-add-inst-save" class="btn btn-primary" type="button">Create Instance</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- CyberArk PSM-Compatible Sign-In / Switch User Modal -->
+  <div id="login-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="login-modal-title">
+    <div class="modal">
+      <h3 id="login-modal-title">Sign In to SmartWorker Admin Console</h3>
+      <p>Supports local RBAC accounts and CyberArk PSM WebForm Dispatcher auto-fill (<code class="mono">#login-username</code>, <code class="mono">#login-password</code>, <code class="mono">#btn-login-submit</code>).</p>
+      <div class="form-grid">
+        <div class="field full">
+          <label for="login-username">Username</label>
+          <input id="login-username" name="username" type="text" autocomplete="username" placeholder="admin or ops_alice" />
+        </div>
+        <div class="field full">
+          <label for="login-password">Password</label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="Enter password" />
+        </div>
+      </div>
+      <div id="login-error" class="reason-text" style="color:var(--danger);margin-bottom:10px;"></div>
+      <div class="modal-actions">
+        <button id="btn-logout" class="btn btn-secondary" type="button">Sign Out</button>
+        <button id="btn-login-cancel" class="btn btn-secondary" type="button">Close</button>
+        <button id="btn-login-submit" class="btn btn-primary" type="button">Sign In</button>
       </div>
     </div>
   </div>

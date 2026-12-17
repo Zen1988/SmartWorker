@@ -14,6 +14,7 @@ from smartworker.engines.growth_engine import detect_growth_anomalies
 from smartworker.engines.incident_engine import detect_incidents, find_stuck_jobs
 from smartworker.engines.reconciler import reconcile_state
 from smartworker.engines.retry_engine import evaluate_and_retry_jobs
+from smartworker.engines.schedule_engine import audit_schedules
 from smartworker.engines.steering_engine import evaluate_and_steer
 from smartworker.models import RunReport, SavesetRecord, WorkflowTree
 
@@ -48,7 +49,7 @@ def _enrich_workflow_sizes(
 
 
 class SmartWorkerOrchestrator:
-    """Runs the full daily healthcheck, retry, growth analysis, incident detection, and 3-tier relief pipeline."""
+    """Runs the full daily healthcheck, retry, growth analysis, incident detection, schedule audit, and 3-tier relief pipeline."""
 
     def __init__(
         self,
@@ -112,6 +113,7 @@ class SmartWorkerOrchestrator:
         dd_adapters_by_name = {status.name: adapter for status, adapter in zip(dd_statuses, self.dd_adapters)}
         devices = self.nw.list_devices()
         workflows = self.nw.list_workflow_trees()
+        workflow_schedules = self.nw.list_workflow_schedules()
 
         retry_since = now_dt - timedelta(hours=self.cfg.retry.retry_lookback_hours)
         failed_jobs = self.nw.list_failed_jobs(since=retry_since)
@@ -150,7 +152,19 @@ class SmartWorkerOrchestrator:
         if anomalies:
             self.store.record_growth_anomalies(run_id, now_dt, anomalies)
 
-        # 4. Smart failure classification & auto-retry (holds retries targeting read-only DDs)
+        # 3b. Schedule Conflict, Merge Advisor & Coverage/Retention Gap Scan (runs before retry
+        #     so false-positive schedule-conflict failures are cleanly correlated and suppressed!)
+        schedule_conflicts, schedule_merges, schedule_gaps = audit_schedules(
+            schedules=workflow_schedules,
+            failed_jobs=failed_jobs,
+            full_savesets=full_savesets,
+            cfg=self.cfg.schedule_audit,
+            now=now_dt,
+        )
+        if schedule_conflicts or schedule_gaps:
+            self.store.record_schedule_audit(run_id, now_dt, schedule_conflicts, schedule_gaps)
+
+        # 4. Smart failure classification & auto-retry (suppresses false-positive schedule conflicts & holds RO DDs)
         readonly_dd_names = {d.name for d in dd_statuses if d.status == "read_only"} | {
             dev.target_dd for dev in devices if (dev.read_only or dev.service_mode) and dev.target_dd
         }
@@ -163,6 +177,7 @@ class SmartWorkerOrchestrator:
             now=now_dt,
             apply=apply,
             readonly_dds=readonly_dd_names,
+            schedule_conflicts=schedule_conflicts,
         )
         if retry_decisions:
             self.store.record_retry_decisions(run_id, mode, now_dt, retry_decisions)
@@ -236,9 +251,16 @@ class SmartWorkerOrchestrator:
             "matured_reclaims": matured_reclaims,
             "retries_planned_or_run": sum(1 for d in retry_decisions if d.decision == "RETRY"),
             "retries_blocked_cred": sum(1 for d in retry_decisions if d.decision == "BLOCK_CREDENTIAL"),
+            "false_positive_schedule_failures": sum(
+                1 for d in retry_decisions if d.decision == "FALSE_POSITIVE_SCHEDULE_CONFLICT"
+            ),
             "growth_anomalies": len(anomalies),
             "incidents": len(incidents),
             "suggest_networker_restart": any(i.suggest_networker_restart for i in incidents),
+            "schedules_scanned": len(workflow_schedules),
+            "schedule_conflicts": len(schedule_conflicts),
+            "schedule_merge_suggestions": len(schedule_merges),
+            "schedule_gaps": len(schedule_gaps),
             "stale_purged": sum(1 for c in cleanup_decisions if c.decision == "PURGE"),
             "cloud_offloaded": sum(1 for c in cloud_decisions if c.decision == "MOVE_TO_CLOUD"),
             "maintenance_actions": len(all_maintenance),
@@ -266,6 +288,10 @@ class SmartWorkerOrchestrator:
             incidents=incidents,
             readonly_devices=readonly_devices,
             stuck_jobs=stuck_jobs,
+            schedules_scanned=len(workflow_schedules),
+            schedule_conflicts=schedule_conflicts,
+            schedule_merge_suggestions=schedule_merges,
+            schedule_gaps=schedule_gaps,
         )
         self.store.finish_run(
             run_id,

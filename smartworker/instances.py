@@ -194,6 +194,7 @@ class InstanceContext:
             ("cloud_min_object_age_days", cfg.cloud_tier, "min_object_age_days"),
             ("cloud_max_after_move_pct", cfg.cloud_tier, "cloud_max_after_move_pct"),
             ("aborted_grace_hours", cfg.cleanup, "aborted_grace_hours"),
+            ("min_full_backups_retained", cfg.schedule_audit, "min_full_backups_retained"),
         ):
             val = getattr(overrides, attr, None)
             if val is not None:
@@ -257,10 +258,321 @@ class InstanceContext:
                 "scenario": scenario,
                 "data_domains": list(self.mock_env.data_domains.keys()),
                 "workflows": len(self.mock_env.workflows),
+                "schedules": len(self.mock_env.schedules),
                 "stale_savesets": len(self.mock_env.stale_savesets),
                 "cloud_candidates": len(self.mock_env.cloud_candidates),
                 "active_jobs": len(self.mock_env.active_job_records),
             }
+
+    def run_schedule_audit(
+        self,
+        mock: bool | None = None,
+        min_full_backups_retained: int | None = None,
+    ) -> dict[str, Any]:
+        """Run a fast, side-effect-free schedule conflict, merge advisor, and retention gap scan."""
+        from smartworker.engines.schedule_engine import audit_schedules
+
+        use_mock = self.default_mock if mock is None else mock
+        cfg = copy.deepcopy(self.base_config)
+        if min_full_backups_retained is not None:
+            cfg.schedule_audit.min_full_backups_retained = min_full_backups_retained
+        now_dt = datetime.now(timezone.utc)
+
+        with self._lock:
+            nw, _dds = build_adapters(
+                cfg, mock=use_mock, mock_env=self.mock_env if use_mock else None
+            )
+            schedules = nw.list_workflow_schedules()
+            failed_jobs = nw.list_failed_jobs(since=now_dt - timedelta(hours=cfg.retry.retry_lookback_hours))
+            full_savesets = nw.list_recent_full_savesets(since=now_dt - timedelta(days=45))
+            conflicts, merges, gaps = audit_schedules(
+                schedules=schedules,
+                failed_jobs=failed_jobs,
+                full_savesets=full_savesets,
+                cfg=cfg.schedule_audit,
+                now=now_dt,
+            )
+            return {
+                "instance_id": self.instance_id,
+                "audited_at": now_dt.isoformat(),
+                "min_full_backups_retained": cfg.schedule_audit.min_full_backups_retained,
+                "schedules_scanned": len(schedules),
+                "conflicts": [asdict(c) for c in conflicts],
+                "merge_suggestions": [asdict(m) for m in merges],
+                "gaps": [asdict(g) for g in gaps],
+            }
+
+    def orchestrate_schedule_changes(
+        self,
+        action: str = "all",  # all | merge | gap
+        target_id: str | None = None,
+        apply: bool = True,
+        mock: bool | None = None,
+    ) -> dict[str, Any]:
+        """Single-click orchestration for schedule merges, gap fixes, or all recommended fixes."""
+        from smartworker.engines.schedule_engine import (
+            apply_gap_fix,
+            apply_merge_suggestion,
+            audit_schedules,
+            orchestrate_all_schedule_fixes,
+        )
+
+        use_mock = self.default_mock if mock is None else mock
+        cfg = copy.deepcopy(self.base_config)
+        now_dt = datetime.now(timezone.utc)
+
+        with self._lock:
+            nw, _dds = build_adapters(
+                cfg, mock=use_mock, mock_env=self.mock_env if use_mock else None
+            )
+            failed_jobs = nw.list_failed_jobs(since=now_dt - timedelta(hours=cfg.retry.retry_lookback_hours))
+            full_savesets = nw.list_recent_full_savesets(since=now_dt - timedelta(days=45))
+            schedules = nw.list_workflow_schedules()
+            conflicts, merges, gaps = audit_schedules(
+                schedules=schedules,
+                failed_jobs=failed_jobs,
+                full_savesets=full_savesets,
+                cfg=cfg.schedule_audit,
+                now=now_dt,
+            )
+
+            changes = []
+            if action == "all":
+                changes, post_conflicts, post_merges, post_gaps = orchestrate_all_schedule_fixes(
+                    nw=nw,
+                    failed_jobs=failed_jobs,
+                    full_savesets=full_savesets,
+                    cfg=cfg.schedule_audit,
+                    now=now_dt,
+                    apply=apply,
+                )
+            elif action == "merge":
+                match = next((m for m in merges if m.suggestion_id == target_id), None)
+                if match is None:
+                    raise KeyError(f"Merge suggestion '{target_id}' not found (may already be resolved)")
+                changes = [apply_merge_suggestion(nw=nw, schedules=schedules, suggestion=match, cfg=cfg.schedule_audit, apply=apply)]
+                post_scheds = nw.list_workflow_schedules()
+                post_conflicts, post_merges, post_gaps = audit_schedules(
+                    post_scheds, failed_jobs, full_savesets, cfg.schedule_audit, now_dt
+                )
+            elif action == "gap":
+                match_gap = next((g for g in gaps if g.gap_id == target_id), None)
+                if match_gap is None:
+                    raise KeyError(f"Schedule gap '{target_id}' not found (may already be resolved)")
+                changes = [apply_gap_fix(nw=nw, schedules=schedules, gap=match_gap, cfg=cfg.schedule_audit, apply=apply)]
+                post_scheds = nw.list_workflow_schedules()
+                post_conflicts, post_merges, post_gaps = audit_schedules(
+                    post_scheds, failed_jobs, full_savesets, cfg.schedule_audit, now_dt
+                )
+            else:
+                raise ValueError(f"Unsupported orchestration action '{action}' (expected 'all', 'merge', or 'gap')")
+
+            store = StateStore(cfg.db_path)
+            try:
+                store.record_schedule_changes(now_dt, changes)
+            finally:
+                store.close()
+
+            return {
+                "instance_id": self.instance_id,
+                "mode": "apply" if apply else "dry_run",
+                "action": action,
+                "target_id": target_id,
+                "changes_count": len(changes),
+                "all_ok": all(c.ok for c in changes),
+                "changes": [asdict(c) for c in changes],
+                "post_audit": {
+                    "schedules_scanned": len(nw.list_workflow_schedules()),
+                    "conflicts_count": len(post_conflicts),
+                    "merge_suggestions_count": len(post_merges),
+                    "gaps_count": len(post_gaps),
+                    "conflicts": [asdict(c) for c in post_conflicts],
+                    "merge_suggestions": [asdict(m) for m in post_merges],
+                    "gaps": [asdict(g) for g in post_gaps],
+                },
+            }
+
+    def plan_or_provision_onboarding(
+        self,
+        req: Any,
+        apply: bool = False,
+        mock: bool | None = None,
+    ) -> dict[str, Any]:
+        """Compute a smart recovery-guaranteed onboarding plan, and optionally 1-click provision it into NetWorker."""
+        from smartworker.engines.schedule_engine import audit_schedules, provision_client_onboarding
+        from smartworker.models import OnboardingRequest
+
+        use_mock = self.default_mock if mock is None else mock
+        cfg = copy.deepcopy(self.base_config)
+        now_dt = datetime.now(timezone.utc)
+
+        onb_req = (
+            req
+            if isinstance(req, OnboardingRequest)
+            else OnboardingRequest(
+                client=req.client.strip(),
+                desired_recovery_days=int(req.desired_recovery_days),
+                saveset_scope=req.saveset_scope or "All",
+                workload_type=req.workload_type or "filesystem",
+                include_hourly=bool(req.include_hourly),
+                hourly_interval_hours=float(req.hourly_interval_hours or 1.0),
+                estimated_full_gib=float(req.estimated_full_gib or 500.0),
+                full_cadence=req.full_cadence or "auto",
+                preferred_start_time=req.preferred_start_time,
+                preferred_full_day=req.preferred_full_day,
+                policy_name=req.policy_name,
+            )
+        )
+
+        with self._lock:
+            nw, dd_adapters = build_adapters(
+                cfg, mock=use_mock, mock_env=self.mock_env if use_mock else None
+            )
+            dd_statuses = [dd.get_status() for dd in dd_adapters]
+            plan, change = provision_client_onboarding(
+                nw=nw,
+                req=onb_req,
+                dd_statuses=dd_statuses,
+                cfg=cfg,
+                now=now_dt,
+                apply=apply,
+            )
+
+            if apply:
+                store = StateStore(cfg.db_path)
+                try:
+                    store.record_schedule_changes(now_dt, [change])
+                finally:
+                    store.close()
+
+            post_scheds = nw.list_workflow_schedules()
+            failed_jobs = nw.list_failed_jobs(since=now_dt - timedelta(hours=cfg.retry.retry_lookback_hours))
+            full_savesets = nw.list_recent_full_savesets(since=now_dt - timedelta(days=45))
+            post_conflicts, post_merges, post_gaps = audit_schedules(
+                post_scheds, failed_jobs, full_savesets, cfg.schedule_audit, now_dt
+            )
+
+            return {
+                "instance_id": self.instance_id,
+                "mode": "apply" if apply else "dry_run",
+                "plan": asdict(plan),
+                "change": asdict(change),
+                "post_audit": {
+                    "schedules_scanned": len(post_scheds),
+                    "conflicts_count": len(post_conflicts),
+                    "merge_suggestions_count": len(post_merges),
+                    "gaps_count": len(post_gaps),
+                },
+            }
+
+    def execute_cli_command(
+        self,
+        command_id: str,
+        args: str,
+        caller_role: str,
+        mock: bool | None = None,
+    ) -> dict[str, Any]:
+        """Run a role-gated Direct NetWorker / Data Domain CLI wrapper command."""
+        from smartworker.cli_wrapper import execute_wrapped_cli
+
+        use_mock = self.default_mock if mock is None else mock
+        with self._lock:
+            res = execute_wrapped_cli(
+                command_id=command_id,
+                args_str=args,
+                caller_role=caller_role,
+                cfg=self.base_config,
+                mock=use_mock,
+                mock_env=self.mock_env if use_mock else None,
+            )
+            res["instance_id"] = self.instance_id
+            return res
+
+    def update_alert_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        """Update email alert SMTP & recipient settings for this instance."""
+        with self._lock:
+            a = self.base_config.alerts
+            for key in (
+                "enabled",
+                "smtp_host",
+                "smtp_port",
+                "use_starttls",
+                "use_ssl",
+                "smtp_username",
+                "from_addr",
+                "to_addrs",
+                "subject_prefix",
+                "daily_once",
+                "daily_digest_hour_utc",
+                "only_send_on_genuine_failures",
+                "suppress_false_positives",
+                "include_critical_incidents",
+                "include_critical_schedule_gaps",
+            ):
+                if key in updates and updates[key] is not None:
+                    setattr(a, key, updates[key])
+            return asdict(a)
+
+    def evaluate_and_send_alert(
+        self,
+        dry_run: bool = True,
+        force: bool = False,
+        to_addrs_override: list[str] | None = None,
+        mock: bool | None = None,
+        smtp_password_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a quick read-only check and build/send a genuine-failure daily email alert."""
+        from smartworker.notifications import build_alert_evaluation, send_email_alert
+
+        use_mock = self.default_mock if mock is None else mock
+        cfg = copy.deepcopy(self.base_config)
+        if to_addrs_override is not None:
+            cfg.alerts.to_addrs = list(to_addrs_override)
+        now_dt = datetime.now(timezone.utc)
+
+        with self._lock:
+            nw, dd_adapters = build_adapters(
+                cfg, mock=use_mock, mock_env=self.mock_env if use_mock else None
+            )
+            store = StateStore(cfg.db_path)
+            try:
+                orch = SmartWorkerOrchestrator(cfg=cfg, store=store, nw=nw, dd_adapters=dd_adapters)
+                report = orch.run(apply=False, force=True, now=now_dt)
+                already_sent = store.was_alert_sent_on_date(now_dt.strftime("%Y-%m-%d"))
+                ev = build_alert_evaluation(
+                    report=report,
+                    cfg=cfg.alerts,
+                    instance_id=self.instance_id,
+                    already_sent_today=already_sent,
+                    force=force,
+                )
+                smtp_pwd = (
+                    smtp_password_override
+                    if smtp_password_override is not None
+                    else cfg.resolve_password(cfg.alerts.smtp_password_env)
+                )
+                ev = send_email_alert(ev, cfg.alerts, smtp_password=smtp_pwd, dry_run=dry_run)
+                if not dry_run:
+                    store.record_alert_history(
+                        sent_at=now_dt,
+                        run_id=report.run_id,
+                        subject=ev.subject,
+                        recipients=ev.recipients,
+                        genuine_failures=ev.genuine_failures_count,
+                        suppressed_fp=ev.suppressed_false_positives_count,
+                        sent=ev.sent,
+                        send_ok=ev.send_ok,
+                        message=ev.send_message,
+                    )
+                return {
+                    "instance_id": self.instance_id,
+                    "run_id": report.run_id,
+                    "dry_run": dry_run,
+                    "already_sent_today": already_sent,
+                    "evaluation": asdict(ev),
+                }
+            finally:
+                store.close()
 
     def get_state_snapshot(self, limit: int = 20) -> dict[str, Any]:
         with self._lock:
@@ -280,6 +592,10 @@ class InstanceContext:
                     "pending_reclaims": store.list_pending_reclaims(status="pending"),
                     "drift_events": store.list_recent_drift_events(limit=limit),
                     "incidents": store.list_recent_incidents(limit=limit),
+                    "schedule_conflicts": store.list_recent_schedule_conflicts(limit=limit),
+                    "schedule_gaps": store.list_recent_schedule_gaps(limit=limit),
+                    "schedule_changes": store.list_recent_schedule_changes(limit=limit),
+                    "alert_history": store.list_recent_alerts(limit=limit),
                 }
             finally:
                 store.close()
@@ -327,6 +643,8 @@ class InstanceContext:
             "cleanup": asdict(cfg.cleanup),
             "cloud_tier": asdict(cfg.cloud_tier),
             "incidents": asdict(cfg.incidents),
+            "schedule_audit": asdict(cfg.schedule_audit),
+            "alerts": asdict(cfg.alerts),
             "retry_rules_count": len(cfg.retry_rules),
         }
 
@@ -351,6 +669,8 @@ class InstanceContext:
             "incidents_critical": g["incidents_critical_active"],
             "incidents_warning": g["incidents_warning_active"],
             "networker_restart_suggested": g["networker_restart_suggested"],
+            "schedule_conflicts": g["schedule_conflicts_active"],
+            "schedule_gaps_critical": g["schedule_gaps_critical_active"],
         }
 
 

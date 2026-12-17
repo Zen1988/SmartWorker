@@ -23,6 +23,7 @@ from smartworker.models import (
     NetWorkerDevice,
     SavesetRecord,
     StaleSaveset,
+    WorkflowSchedule,
     WorkflowTree,
 )
 
@@ -499,3 +500,167 @@ class NetWorkerCliAdapter(NetWorkerAdapter):
         target = f"{candidate.ssid}/{candidate.cloneid}" if candidate.cloneid else candidate.ssid
         self._run_cmd([self._bin("nsrstage"), "-b", target_cloud_pool, "-m", "-S", target])
         return True, f"CLI nsrstage -b {target_cloud_pool} -m -S {target} moved to Cloud Tier"
+
+    def list_workflow_schedules(self) -> list[WorkflowSchedule]:
+        pool_to_dd = self._pool_to_dd_map()
+        act_out = self._run_cmd(
+            [self._bin("nsradmin"), "-i", "-"],
+            stdin_text=". type: NSR Protection Policy Action\nprint\n",
+        )
+        wf_out = ""
+        try:
+            wf_out = self._run_cmd(
+                [self._bin("nsradmin"), "-i", "-"],
+                stdin_text=". type: NSR Protection Policy Workflow\nprint\n",
+            )
+        except AdapterError:
+            wf_out = ""
+        return parse_nsradmin_schedules(act_out, workflows_text=wf_out, pool_to_dd=pool_to_dd)
+
+    def apply_workflow_schedule(self, schedule: WorkflowSchedule) -> tuple[bool, str]:
+        day_keys = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+        activities = ", ".join(schedule.day_levels.get(d, "incr") for d in day_keys)
+        enabled_val = "Yes" if schedule.enabled else "No"
+        browse_days = schedule.browse_days or schedule.retention_days
+        script = (
+            f". type: NSR Protection Policy Action; policy name: {schedule.policy_name}; "
+            f"workflow name: {schedule.workflow_name}; name: {schedule.action_name}\n"
+            f"update schedule activities: {activities}; retention period: {schedule.retention_days} days; "
+            f"browse period: {browse_days} days; destination pool: {schedule.pool_name}; enabled: {enabled_val}\n"
+        )
+        self._run_cmd([self._bin("nsradmin"), "-i", "-"], stdin_text=script)
+        return True, f"CLI nsradmin updated '{schedule.tree_id}' (ret={schedule.retention_days}d, activities=[{activities}])"
+
+    def disable_workflow_schedule(
+        self, policy_name: str, workflow_name: str, action_name: str = "backup"
+    ) -> tuple[bool, str]:
+        script = (
+            f". type: NSR Protection Policy Workflow; policy name: {policy_name}; name: {workflow_name}\n"
+            f"update enabled: No\n"
+        )
+        self._run_cmd([self._bin("nsradmin"), "-i", "-"], stdin_text=script)
+        return True, f"CLI nsradmin disabled redundant workflow '{policy_name}/{workflow_name}/{action_name}'"
+
+    def trigger_full_backup(
+        self, policy_name: str, workflow_name: str, action_name: str = "backup"
+    ) -> tuple[bool, str]:
+        self._run_cmd(
+            [
+                self._bin("nsrworkflow"),
+                "-p",
+                policy_name,
+                "-w",
+                workflow_name,
+                "-A",
+                action_name,
+                "-l",
+                "full",
+            ]
+        )
+        return True, f"CLI nsrworkflow started immediate Full backup for '{policy_name}/{workflow_name}/{action_name}'"
+
+
+def _parse_cli_retention_days(val: str) -> int:
+    text = (val or "").strip().lower()
+    if not text:
+        return 30
+    m = re.match(r"^(\d+)\s*(day|days|week|weeks|month|months|year|years)?", text)
+    if not m:
+        return 30
+    num = int(m.group(1))
+    unit = m.group(2) or "days"
+    if unit.startswith("week"):
+        return num * 7
+    if unit.startswith("month"):
+        return num * 30
+    if unit.startswith("year"):
+        return num * 365
+    return num
+
+
+def parse_nsradmin_schedules(
+    actions_text: str,
+    workflows_text: str = "",
+    pool_to_dd: dict[str, str] | None = None,
+) -> list[WorkflowSchedule]:
+    """Parse `nsradmin` output for NSR Protection Policy Action + Workflow into WorkflowSchedule objects."""
+    pool_map = pool_to_dd or {}
+    day_keys = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+
+    wf_meta: dict[tuple[str, str], dict[str, str]] = {}
+    for blk in parse_nsradmin_blocks(workflows_text):
+        key = (blk.get("policy name", ""), blk.get("name", ""))
+        if key[1]:
+            wf_meta[key] = blk
+
+    schedules: list[WorkflowSchedule] = []
+    for blk in parse_nsradmin_blocks(actions_text):
+        action_type = blk.get("action type", "").lower()
+        if action_type and "backup" not in action_type:
+            continue
+
+        pol_name = blk.get("policy name", "")
+        wf_name = blk.get("workflow name", "")
+        act_name = blk.get("name", "backup")
+        wf_blk = wf_meta.get((pol_name, wf_name), {})
+
+        start_time = (blk.get("start time") or wf_blk.get("start time") or "22:00").strip()[:5]
+        raw_interval = (blk.get("interval") or wf_blk.get("start interval") or wf_blk.get("interval") or "").strip()
+        interval_hours: float | None = None
+        if ":" in raw_interval:
+            try:
+                hh, mm = raw_interval.split(":", 1)
+                total_h = int(hh) + int(mm) / 60.0
+                if 0 < total_h < 24.0:
+                    interval_hours = total_h
+            except ValueError:
+                interval_hours = None
+
+        raw_acts = blk.get("schedule activities", blk.get("action schedule", ""))
+        tokens = [t.strip().lower() for t in re.split(r"[,\s]+", raw_acts) if t.strip()]
+        day_levels: dict[str, str] = {}
+        if len(tokens) >= 7:
+            for d_key, tok in zip(day_keys, tokens[:7]):
+                day_levels[d_key] = "incr" if tok in ("incremental", "incr", "1", "2", "3", "4", "5", "6", "7", "8", "9") else tok
+
+        period = blk.get("schedule period", "week").lower()
+        if interval_hours is not None:
+            cadence = "hourly"
+        elif "month" in period:
+            cadence = "monthly"
+        elif day_levels and sum(1 for v in day_levels.values() if v != "skip") <= 1:
+            cadence = "weekly"
+        else:
+            cadence = "daily"
+
+        raw_clients = blk.get("clients") or wf_blk.get("protection groups") or wf_blk.get("clients") or wf_name
+        clients = [c.strip() for c in raw_clients.split(",") if c.strip()] or [wf_name]
+        pool_name = blk.get("destination pool", "")
+        ret_days = _parse_cli_retention_days(blk.get("retention period", "30 days"))
+        browse_raw = blk.get("browse period", "")
+        browse_days = _parse_cli_retention_days(browse_raw) if browse_raw else None
+        enabled_str = (blk.get("enabled") or wf_blk.get("enabled") or "Yes").lower()
+
+        schedules.append(
+            WorkflowSchedule(
+                policy_name=pol_name,
+                workflow_name=wf_name,
+                action_name=act_name,
+                clients=clients,
+                saveset_scope=blk.get("saveset", "All") or "All",
+                workload_type=blk.get("workload type", "filesystem") or "filesystem",
+                cadence=cadence,
+                start_time=start_time,
+                interval_hours=interval_hours,
+                estimated_duration_min=int(blk.get("estimated duration min", "0") or 0)
+                or (180 if cadence in ("weekly", "monthly") else (15 if cadence == "hourly" else 45)),
+                day_levels=day_levels,
+                retention_days=ret_days,
+                browse_days=browse_days,
+                pool_name=pool_name,
+                target_dd=pool_map.get(pool_name, ""),
+                enabled=enabled_str in ("yes", "true", "enabled"),
+                schedule_name=blk.get("schedule name", ""),
+            )
+        )
+    return schedules

@@ -8,12 +8,13 @@ from datetime import datetime, timedelta
 from smartworker.adapters.base import NetWorkerAdapter
 from smartworker.config import RetryConfig, RetryRule
 from smartworker.db import StateStore
-from smartworker.models import FailedJob, RetryDecision
+from smartworker.models import FailedJob, RetryDecision, ScheduleConflict
 
 # Strict safety precedence: credential/auth MUST always be evaluated first
 # so we never accidentally retry an auth failure that also logged a timeout.
 CATEGORY_PRECEDENCE = (
     "credential_auth",
+    "schedule_conflict",
     "capacity_full",
     "config_missing",
     "transient",
@@ -51,6 +52,7 @@ def evaluate_and_retry_jobs(
     now: datetime,
     apply: bool,
     readonly_dds: set[str] | None = None,
+    schedule_conflicts: list[ScheduleConflict] | None = None,
 ) -> list[RetryDecision]:
     """Classify failed jobs and execute safe retries when `apply=True`."""
     if not cfg.enabled:
@@ -58,6 +60,11 @@ def evaluate_and_retry_jobs(
 
     decisions: list[RetryDecision] = []
     ro_dd_set = readonly_dds or set()
+    conflict_by_job_id: dict[str, ScheduleConflict] = {}
+    for conf in schedule_conflicts or []:
+        for jid in conf.false_positive_job_ids:
+            conflict_by_job_id[jid] = conf
+
     since_day = now - timedelta(hours=24)
     in_window = _is_within_allowed_window(now, cfg.allowed_hours_start, cfg.allowed_hours_end)
 
@@ -80,6 +87,33 @@ def evaluate_and_retry_jobs(
                     reason=(
                         f"Credential/auth error matched [{rule_id}] — retry BLOCKED "
                         "to prevent account lockout; requires credential verification."
+                    ),
+                )
+            )
+            continue
+
+        matched_conflict = conflict_by_job_id.get(job.job_id)
+        if category == "schedule_conflict" or (
+            matched_conflict is not None and category in ("transient", "unknown")
+        ):
+            conflict_ref = (
+                f" Correlated with schedule overlap [{matched_conflict.conflict_id}]: "
+                f"{matched_conflict.workflow_a} <-> {matched_conflict.workflow_b} ({matched_conflict.overlap_window})."
+                if matched_conflict is not None
+                else ""
+            )
+            decisions.append(
+                RetryDecision(
+                    job_id=job.job_id,
+                    tree_id=tree_id,
+                    client=job.client,
+                    category="schedule_conflict",
+                    matched_rule_id=rule_id or (matched_conflict.conflict_id if matched_conflict else None),
+                    matched_pattern=pattern,
+                    decision="FALSE_POSITIVE_SCHEDULE_CONFLICT",
+                    reason=(
+                        "False-positive backup failure caused by overlapping NetWorker schedule — "
+                        f"blind retry suppressed; consolidate/stagger schedules instead.{conflict_ref}"
                     ),
                 )
             )

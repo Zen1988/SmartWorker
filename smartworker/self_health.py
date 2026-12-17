@@ -188,6 +188,10 @@ class SelfMetricsRegistry:
         self.incidents_critical_active: int = 0
         self.incidents_warning_active: int = 0
         self.networker_restart_suggested: bool = False
+        self.schedule_conflicts_active: int = 0
+        self.schedule_gaps_critical_active: int = 0
+        self.schedule_gaps_warning_active: int = 0
+        self.schedule_merge_suggestions_active: int = 0
         self.dd_gauges: dict[str, dict[str, float]] = {}
 
     def mark_run_started(self, stage: str = "running") -> None:
@@ -229,6 +233,13 @@ class SelfMetricsRegistry:
                 self.incidents_critical_active = sum(1 for i in incs if i.get("severity") == "CRITICAL")
                 self.incidents_warning_active = sum(1 for i in incs if i.get("severity") == "WARNING")
                 self.networker_restart_suggested = any(bool(i.get("suggest_networker_restart")) for i in incs)
+                s_confs = report.get("schedule_conflicts", []) or []
+                s_gaps = report.get("schedule_gaps", []) or []
+                s_merges = report.get("schedule_merge_suggestions", []) or []
+                self.schedule_conflicts_active = len(s_confs)
+                self.schedule_gaps_critical_active = sum(1 for g in s_gaps if g.get("severity") == "CRITICAL")
+                self.schedule_gaps_warning_active = sum(1 for g in s_gaps if g.get("severity") == "WARNING")
+                self.schedule_merge_suggestions_active = len(s_merges)
 
                 # Only count actual executed work in cumulative "work done" counters for apply mode,
                 # while still tracking decision distribution for observability.
@@ -451,6 +462,10 @@ class SelfMetricsRegistry:
                     "incidents_critical_active": self.incidents_critical_active,
                     "incidents_warning_active": self.incidents_warning_active,
                     "networker_restart_suggested": self.networker_restart_suggested,
+                    "schedule_conflicts_active": self.schedule_conflicts_active,
+                    "schedule_gaps_critical_active": self.schedule_gaps_critical_active,
+                    "schedule_gaps_warning_active": self.schedule_gaps_warning_active,
+                    "schedule_merge_suggestions_active": self.schedule_merge_suggestions_active,
                     "data_domains": {k: dict(v) for k, v in self.dd_gauges.items()},
                 },
             }
@@ -557,6 +572,16 @@ class SelfMetricsRegistry:
             "# HELP smartworker_networker_restart_suggested 1 if SmartWorker recommends restarting NetWorker services (read-only/zombie cascade).",
             "# TYPE smartworker_networker_restart_suggested gauge",
             f"smartworker_networker_restart_suggested {1 if g['networker_restart_suggested'] else 0}",
+            "# HELP smartworker_schedule_conflicts_active Overlapping NetWorker backup schedules causing false-positive failures.",
+            "# TYPE smartworker_schedule_conflicts_active gauge",
+            f"smartworker_schedule_conflicts_active {g['schedule_conflicts_active']}",
+            "# HELP smartworker_schedule_gaps_active Backup retention/coverage gaps detected on last run by severity.",
+            "# TYPE smartworker_schedule_gaps_active gauge",
+            f'smartworker_schedule_gaps_active{{severity="critical"}} {g["schedule_gaps_critical_active"]}',
+            f'smartworker_schedule_gaps_active{{severity="warning"}} {g["schedule_gaps_warning_active"]}',
+            "# HELP smartworker_schedule_merge_suggestions_active Consolidated schedule merge blueprints suggested.",
+            "# TYPE smartworker_schedule_merge_suggestions_active gauge",
+            f"smartworker_schedule_merge_suggestions_active {g['schedule_merge_suggestions_active']}",
         ])
 
         if g["data_domains"]:

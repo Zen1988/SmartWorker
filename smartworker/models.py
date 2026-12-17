@@ -360,6 +360,150 @@ class IncidentAdvisory:
 
 
 @dataclass(slots=True)
+class WorkflowSchedule:
+    """Represents a NetWorker workflow/action backup schedule and retention policy."""
+
+    policy_name: str
+    workflow_name: str
+    action_name: str
+    clients: list[str]
+    saveset_scope: str = "All"  # e.g. All | /data | vm:* | RMAN:/oradata | RMAN:ARCHIVELOG
+    workload_type: str = "filesystem"  # filesystem | vmware | database | db_logs
+    cadence: str = "daily"  # hourly | daily | weekly | monthly | custom
+    start_time: str = "22:00"  # 24-hour HH:MM
+    interval_hours: float | None = None  # e.g. 1.0 or 4.0 for hourly/periodic backups
+    estimated_duration_min: int = 60
+    day_levels: dict[str, str] = field(default_factory=dict)  # sun..sat -> full|synth_full|incr|diff|logs|skip
+    monthly_day: int | None = None  # 1..31 when cadence == 'monthly'
+    blackout_windows: list[str] = field(default_factory=list)  # e.g. ["22:00-01:30"]
+    retention_days: int = 30
+    browse_days: int | None = None
+    pool_name: str = ""
+    target_dd: str = ""
+    enabled: bool = True
+    schedule_name: str = ""
+
+    @property
+    def tree_id(self) -> str:
+        return f"{self.policy_name}/{self.workflow_name}/{self.action_name}"
+
+
+@dataclass(slots=True)
+class ScheduleConflict:
+    """Detected overlapping backup schedule causing false-positive NetWorker failures or lock contention."""
+
+    conflict_id: str
+    conflict_type: str  # DAILY_WEEKLY_COLLISION | HOURLY_WINDOW_COLLISION | WEEKLY_MONTHLY_COLLISION | SAME_CLIENT_OVERLAP
+    severity: str  # CRITICAL | WARNING
+    client: str
+    saveset_scope: str
+    workflow_a: str
+    workflow_b: str
+    overlap_days: list[str] = field(default_factory=list)
+    overlap_window: str = ""
+    false_positive_job_ids: list[str] = field(default_factory=list)
+    summary: str = ""
+    impact: str = ""
+
+
+@dataclass(slots=True)
+class ScheduleMergeSuggestion:
+    """Actionable consolidated schedule proposal showing how Hourly, Daily, Weekly, and Monthly coexist without conflict."""
+
+    suggestion_id: str
+    client: str
+    saveset_scope: str
+    source_workflows: list[str]
+    strategy: str  # MERGE_DAILY_WEEKLY_SINGLE_WORKFLOW | MERGE_WITH_HOURLY_BLACKOUT | MERGE_WEEKLY_MONTHLY_OVERRIDE | STAGGER_WINDOWS
+    proposed_workflow_name: str
+    proposed_schedule_matrix: dict[str, str] = field(default_factory=dict)
+    proposed_retention_days: int = 15
+    proposed_browse_days: int = 15
+    hourly_cadence: str | None = None
+    eliminated_conflicts: int = 0
+    rationale: str = ""
+    implementation_steps: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ScheduleGap:
+    """Detected backup coverage or retention/recovery-chain gap (e.g., 7-day retention unable to retain 2 full backups)."""
+
+    gap_id: str
+    gap_type: str  # INSUFFICIENT_FULL_RETENTION | BELOW_MIN_FULL_COPIES | NO_FULL_BACKUP | UNCOVERED_DAYS | LONG_INCREMENTAL_CHAIN | BROWSE_WINDOW_GAP | DISABLED_COVERAGE
+    severity: str  # CRITICAL | WARNING
+    client: str
+    workflow_id: str
+    current_retention_days: int | None = None
+    recommended_retention_days: int | None = None
+    full_interval_days: int | None = None
+    guaranteed_full_copies: int | None = None
+    required_full_copies: int = 2
+    actual_full_copies_on_disk: int | None = None
+    uncovered_days: list[str] = field(default_factory=list)
+    title: str = ""
+    summary: str = ""
+    recommendation: str = ""
+
+
+@dataclass(slots=True)
+class ScheduleChangeResult:
+    """Audit record for a single-click orchestrated schedule change (merge, gap fix, or onboarding)."""
+
+    change_id: str
+    change_type: str  # APPLY_MERGE | FIX_RETENTION_GAP | FIX_COVERAGE_GAP | FIX_NO_FULL_GAP | FIX_BROWSE_GAP | FIX_DISABLED_GAP | TRIGGER_FULL_COPY | ONBOARD_CLIENT
+    target_id: str  # suggestion_id, gap_id, or client name
+    client: str
+    executed: bool
+    ok: bool
+    summary: str
+    actions_taken: list[str] = field(default_factory=list)
+    updated_workflows: list[str] = field(default_factory=list)
+    disabled_workflows: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class OnboardingRequest:
+    """User-facing request to onboard a new client by simply specifying recovery retention days."""
+
+    client: str
+    desired_recovery_days: int = 7  # User only needs to specify how many days to recover back!
+    saveset_scope: str = "All"
+    workload_type: str = "filesystem"  # filesystem | vmware | database | db_logs
+    include_hourly: bool = False
+    hourly_interval_hours: float = 1.0
+    estimated_full_gib: float = 500.0
+    full_cadence: str = "auto"  # auto | weekly | daily
+    preferred_start_time: str | None = None
+    preferred_full_day: str | None = None
+    policy_name: str | None = None
+
+
+@dataclass(slots=True)
+class OnboardingPlan:
+    """Smart, conflict-free, recovery-guaranteed onboarding blueprint computed from an OnboardingRequest."""
+
+    request_client: str
+    desired_recovery_days: int
+    effective_retention_days: int
+    effective_browse_days: int
+    full_interval_days: int
+    guaranteed_full_copies: int
+    recoverability_proof: str
+    selected_dd: str
+    selected_pool: str
+    dd_selection_reason: str
+    chosen_start_time: str
+    chosen_full_day: str
+    hourly_blackout_window: str | None
+    proposed_schedules: list[WorkflowSchedule] = field(default_factory=list)
+    schedule_matrix: dict[str, str] = field(default_factory=dict)
+    conflicts_verified_zero: bool = True
+    gaps_verified_zero: bool = True
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class DataDomainProjection:
     """Before vs. Projected After summary for one Data Domain."""
 
@@ -407,6 +551,10 @@ class RunReport:
     incidents: list[IncidentAdvisory] = field(default_factory=list)
     readonly_devices: list[NetWorkerDevice] = field(default_factory=list)
     stuck_jobs: list[ActiveJob] = field(default_factory=list)
+    schedules_scanned: int = 0
+    schedule_conflicts: list[ScheduleConflict] = field(default_factory=list)
+    schedule_merge_suggestions: list[ScheduleMergeSuggestion] = field(default_factory=list)
+    schedule_gaps: list[ScheduleGap] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize run report to JSON-compatible dictionary."""

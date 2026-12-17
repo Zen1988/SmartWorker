@@ -19,6 +19,7 @@ from smartworker.models import (
     NetWorkerDevice,
     SavesetRecord,
     StaleSaveset,
+    WorkflowSchedule,
     WorkflowTree,
 )
 
@@ -231,6 +232,18 @@ class MockEnvironment:
                 log_excerpt="VDDK snapshot quiesce timeout on vm-win-app09",
                 target_dd="dd01",
             ),
+            FailedJob(
+                job_id="job-9004",
+                policy_name="Prod_DB",
+                workflow_name="wf_erp_oracle_hourly_logs",
+                action_name="backup",
+                client="erp-db-01.corp.local",
+                failed_at=self.now - timedelta(hours=1),
+                exit_code=1,
+                error_message="Cannot start backup: workflow 'wf_erp_oracle' is already running for client erp-db-01.corp.local",
+                log_excerpt="savegrp: exclusive backup lock held by overlapping weekly full workflow wf_erp_oracle",
+                target_dd="dd01",
+            ),
         ]
 
         # Full backup history (last 5 weekly fulls) + latest full showing:
@@ -403,6 +416,156 @@ class MockEnvironment:
             ),
         ]
 
+        # Workflow Schedules demonstrating every schedule conflict, merge pattern & retention/coverage gap:
+        # 1) erp-db-01: Hourly logs (every 1h, no blackout) + Daily Incr (22:00) + Weekly Full (Sun 22:00)
+        #    -> Collides every night & Sunday, triggering false-positive job-9004!
+        # 2) web-01 / web-02: Separate Daily (Mon-Sun 22:00) + Weekly Full (Sun 22:30)
+        #    -> Sunday collision! Suggests merging into single unified Daily+Weekly workflow.
+        # 3) app01: Weekly Full (Sun) + Mon-Fri Incr, Sat SKIP, ONLY 7-DAY RETENTION!
+        #    -> CRITICAL gap: 7d retention cannot hold >= 2 Full backups (breaks jumping back to previous week) + Sat uncovered!
+        # 4) fin-report-01: Incremental-only schedule with ZERO Full backups scheduled -> CRITICAL gap!
+        # 5) arch-01: Compliant unified schedule (Sun Full + Mon-Sat Incr, 60d retention) -> zero issues!
+        self.schedules: list[WorkflowSchedule] = [
+            WorkflowSchedule(
+                policy_name="Prod_DB",
+                workflow_name="wf_erp_oracle",
+                action_name="backup",
+                clients=["erp-db-01.corp.local"],
+                saveset_scope="RMAN:/oradata",
+                workload_type="database",
+                cadence="weekly",
+                start_time="22:00",
+                estimated_duration_min=180,
+                day_levels={"sun": "full", "mon": "skip", "tue": "skip", "wed": "skip", "thu": "skip", "fri": "skip", "sat": "skip"},
+                retention_days=14,
+                browse_days=14,
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                schedule_name="Weekly_Sun_Full",
+            ),
+            WorkflowSchedule(
+                policy_name="Prod_DB",
+                workflow_name="wf_erp_oracle_daily",
+                action_name="backup",
+                clients=["erp-db-01.corp.local"],
+                saveset_scope="RMAN:/oradata",
+                workload_type="database",
+                cadence="daily",
+                start_time="22:00",
+                estimated_duration_min=60,
+                day_levels={"sun": "incr", "mon": "incr", "tue": "incr", "wed": "incr", "thu": "incr", "fri": "incr", "sat": "incr"},
+                retention_days=14,
+                browse_days=14,
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                schedule_name="Daily_All_Incr",
+            ),
+            WorkflowSchedule(
+                policy_name="Prod_DB",
+                workflow_name="wf_erp_oracle_hourly_logs",
+                action_name="backup",
+                clients=["erp-db-01.corp.local"],
+                saveset_scope="RMAN:ARCHIVELOG",
+                workload_type="db_logs",
+                cadence="hourly",
+                start_time="00:00",
+                interval_hours=1.0,
+                estimated_duration_min=15,
+                day_levels={"sun": "logs", "mon": "logs", "tue": "logs", "wed": "logs", "thu": "logs", "fri": "logs", "sat": "logs"},
+                blackout_windows=[],
+                retention_days=14,
+                browse_days=14,
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                schedule_name="Hourly_ArchiveLogs",
+            ),
+            WorkflowSchedule(
+                policy_name="Prod_Web",
+                workflow_name="wf_web_tier",
+                action_name="backup",
+                clients=["web-01.corp.local", "web-02.corp.local"],
+                saveset_scope="/var/www",
+                workload_type="filesystem",
+                cadence="daily",
+                start_time="22:00",
+                estimated_duration_min=45,
+                day_levels={"sun": "incr", "mon": "incr", "tue": "incr", "wed": "incr", "thu": "incr", "fri": "incr", "sat": "incr"},
+                retention_days=15,
+                browse_days=15,
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                schedule_name="Daily_Web_Incr",
+            ),
+            WorkflowSchedule(
+                policy_name="Prod_Web",
+                workflow_name="wf_web_weekly_full",
+                action_name="backup",
+                clients=["web-01.corp.local", "web-02.corp.local"],
+                saveset_scope="/var/www",
+                workload_type="filesystem",
+                cadence="weekly",
+                start_time="22:30",
+                estimated_duration_min=120,
+                day_levels={"sun": "full", "mon": "skip", "tue": "skip", "wed": "skip", "thu": "skip", "fri": "skip", "sat": "skip"},
+                retention_days=15,
+                browse_days=15,
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                schedule_name="Weekly_Web_Sun_Full",
+            ),
+            WorkflowSchedule(
+                policy_name="Prod_FS",
+                workflow_name="wf_app_files",
+                action_name="backup",
+                clients=["app01.corp.local"],
+                saveset_scope="/data",
+                workload_type="filesystem",
+                cadence="daily",
+                start_time="23:00",
+                estimated_duration_min=90,
+                day_levels={"sun": "full", "mon": "incr", "tue": "incr", "wed": "incr", "thu": "incr", "fri": "incr", "sat": "skip"},
+                retention_days=7,
+                browse_days=7,
+                pool_name="DD01_Backup_Pool",
+                target_dd="dd01",
+                schedule_name="WeeklyFull_7DayRetention",
+            ),
+            WorkflowSchedule(
+                policy_name="Prod_Fin",
+                workflow_name="wf_fin_incr_only",
+                action_name="backup",
+                clients=["fin-report-01.corp.local"],
+                saveset_scope="/fin/reports",
+                workload_type="filesystem",
+                cadence="daily",
+                start_time="03:00",
+                estimated_duration_min=30,
+                day_levels={"sun": "incr", "mon": "incr", "tue": "incr", "wed": "incr", "thu": "incr", "fri": "incr", "sat": "incr"},
+                retention_days=14,
+                browse_days=14,
+                pool_name="DD02_Backup_Pool",
+                target_dd="dd02",
+                schedule_name="Daily_Incr_Only_Broken",
+            ),
+            WorkflowSchedule(
+                policy_name="Prod_Archive",
+                workflow_name="wf_dd02_steady",
+                action_name="backup",
+                clients=["arch-01.corp.local"],
+                saveset_scope="/archive",
+                workload_type="filesystem",
+                cadence="daily",
+                start_time="01:00",
+                estimated_duration_min=90,
+                day_levels={"sun": "full", "mon": "incr", "tue": "incr", "wed": "incr", "thu": "incr", "fri": "incr", "sat": "incr"},
+                retention_days=60,
+                browse_days=60,
+                pool_name="DD02_Backup_Pool",
+                target_dd="dd02",
+                schedule_name="Unified_Compliant_60d",
+            ),
+        ]
+
         if scenario == "readonly_storm":
             self._apply_readonly_storm_scenario()
 
@@ -570,6 +733,63 @@ class MockNetWorkerAdapter(NetWorkerAdapter):
         self.staged_to_cloud.append((candidate.ssid, target_cloud_pool))
         candidate.already_on_cloud_tier = True
         return True, f"[MOCK] Staged {candidate.ssid} -> {target_cloud_pool}"
+
+    def list_workflow_schedules(self) -> list[WorkflowSchedule]:
+        return list(self.env.schedules)
+
+    def apply_workflow_schedule(self, schedule: WorkflowSchedule) -> tuple[bool, str]:
+        replaced = False
+        for idx, existing in enumerate(self.env.schedules):
+            if existing.tree_id == schedule.tree_id:
+                self.env.schedules[idx] = schedule
+                replaced = True
+                break
+        if not replaced:
+            self.env.schedules.append(schedule)
+            # Also register a corresponding WorkflowTree for newly onboarded non-hourly schedules
+            if schedule.cadence != "hourly" and not any(w.tree_id == schedule.tree_id for w in self.env.workflows):
+                self.env.workflows.append(
+                    WorkflowTree(
+                        policy_name=schedule.policy_name,
+                        workflow_name=schedule.workflow_name,
+                        action_name=schedule.action_name,
+                        pool_name=schedule.pool_name,
+                        target_dd=schedule.target_dd,
+                        clients=list(schedule.clients),
+                        retention_days=schedule.retention_days,
+                        latest_full_logical_gib=500.0,
+                        daily_incr_logical_gib=25.0,
+                        current_post_comp_gib=250.0,
+                    )
+                )
+        else:
+            # Keep matching WorkflowTree retention in sync
+            for wf in self.env.workflows:
+                if wf.tree_id == schedule.tree_id:
+                    wf.retention_days = schedule.retention_days
+                    if schedule.pool_name:
+                        wf.pool_name = schedule.pool_name
+                    if schedule.target_dd:
+                        wf.target_dd = schedule.target_dd
+        verb = "Updated" if replaced else "Created"
+        bo = f", blackout={schedule.blackout_windows}" if schedule.blackout_windows else ""
+        return True, f"[MOCK] {verb} schedule '{schedule.tree_id}' (ret={schedule.retention_days}d, start={schedule.start_time}{bo})"
+
+    def disable_workflow_schedule(
+        self, policy_name: str, workflow_name: str, action_name: str = "backup"
+    ) -> tuple[bool, str]:
+        target_id = f"{policy_name}/{workflow_name}/{action_name}"
+        for sched in self.env.schedules:
+            if sched.tree_id == target_id:
+                sched.enabled = False
+                return True, f"[MOCK] Disabled redundant workflow schedule '{target_id}'"
+        return False, f"[MOCK] Schedule '{target_id}' not found"
+
+    def trigger_full_backup(
+        self, policy_name: str, workflow_name: str, action_name: str = "backup"
+    ) -> tuple[bool, str]:
+        target_id = f"{policy_name}/{workflow_name}/{action_name}"
+        return True, f"[MOCK] Triggered immediate on-demand Full backup for '{target_id}'"
 
 
 class MockDataDomainAdapter(DataDomainAdapter):

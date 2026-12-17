@@ -183,5 +183,55 @@ def render_text_report(report: RunReport) -> str:
             )
             lines.append(f"      Reason: {ev.reason}")
 
+    # 8. Schedule Audit: Conflicts (False-Positive Failures), Merge Blueprints & Coverage/Retention Gaps
+    lines.append(
+        f"\n[8] SCHEDULE AUDIT: CONFLICTS, MERGE SUGGESTIONS & RETENTION GAPS "
+        f"(scanned={report.schedules_scanned})"
+    )
+    if (
+        not report.schedule_conflicts
+        and not report.schedule_merge_suggestions
+        and not report.schedule_gaps
+    ):
+        lines.append("  All scanned backup schedules are conflict-free and meet >=2 Full retention & daily coverage rules.")
+    else:
+        if report.schedule_conflicts:
+            lines.append(f"  -- Schedule Conflicts ({len(report.schedule_conflicts)}) --")
+            for c in report.schedule_conflicts:
+                fp_tag = f" [FALSE-POSITIVE JOBS: {', '.join(c.false_positive_job_ids)}]" if c.false_positive_job_ids else ""
+                lines.append(
+                    f"  - [{c.severity}][{c.conflict_type}] {c.conflict_id} | client={c.client} ({c.saveset_scope}){fp_tag}"
+                )
+                lines.append(f"      Overlap: {c.workflow_a} <-> {c.workflow_b} | window={c.overlap_window}")
+                lines.append(f"      Summary: {c.summary}")
+
+        if report.schedule_merge_suggestions:
+            lines.append(f"  -- Suggested Merged Schedules ({len(report.schedule_merge_suggestions)}) --")
+            for m in report.schedule_merge_suggestions:
+                lines.append(
+                    f"  - [{m.strategy}] {m.suggestion_id} | client={m.client} -> '{m.proposed_workflow_name}' "
+                    f"(retention={m.proposed_retention_days}d, eliminates {m.eliminated_conflicts} conflict(s))"
+                )
+                lines.append(f"      Rationale: {m.rationale}")
+                if m.hourly_cadence:
+                    lines.append(f"      Hourly Coverage: {m.hourly_cadence}")
+                for day_k, spec in m.proposed_schedule_matrix.items():
+                    lines.append(f"        * {day_k.upper():<16}: {spec}")
+                for idx, step in enumerate(m.implementation_steps, start=1):
+                    lines.append(f"        {idx}. {step}")
+
+        if report.schedule_gaps:
+            lines.append(f"  -- Coverage & Retention Gaps ({len(report.schedule_gaps)}) --")
+            for g in report.schedule_gaps:
+                ret_tag = (
+                    f" (current={g.current_retention_days}d -> recommend>={g.recommended_retention_days}d)"
+                    if g.current_retention_days is not None and g.recommended_retention_days is not None
+                    else ""
+                )
+                lines.append(f"  - [{g.severity}][{g.gap_type}] {g.gap_id} | client={g.client}{ret_tag}")
+                lines.append(f"      Title: {g.title}")
+                lines.append(f"      Summary: {g.summary}")
+                lines.append(f"      Fix: {g.recommendation}")
+
     lines.append("\n" + "=" * 96)
     return "\n".join(lines)
