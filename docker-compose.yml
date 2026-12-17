@@ -7,10 +7,9 @@ services:
     ports:
       - "8080:8080"
     environment:
-      # Boots 2 isolated mock NetWorker instances (nw-prod-1 & nw-prod-2) out of the box.
-      # Mount your per-instance .toml files into /config/instances and set SMARTWORKER_MOCK=false for live mode.
-      SMARTWORKER_MOCK: "true"
-      SMARTWORKER_MULTI_MOCK: "true"
+      # Clean Live Mode (zero mock/sample data).
+      # Add NetWorker instances via the Web UI (+ Add Instance) or mount .toml files into /config/instances.
+      SMARTWORKER_MOCK: "false"
       SMARTWORKER_DATA_DIR: "/data"
       SMARTWORKER_INSTANCES_DIR: "/config/instances"
       # Per-instance credentials for live mode (passed via env or secrets):

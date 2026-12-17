@@ -62,7 +62,7 @@ class InstanceContext:
         instance_id: str,
         display_name: str,
         base_config: SmartWorkerConfig,
-        default_mock: bool = True,
+        default_mock: bool = False,
         mock_scenario: str = "default",
         config_path: str | None = None,
         max_run_duration_sec: float = 900.0,
@@ -1076,6 +1076,10 @@ class InstanceManager:
 
     def get(self, instance_id: str | None = None) -> InstanceContext:
         with self._lock:
+            if not self._instances:
+                raise KeyError(
+                    "No NetWorker instance configured yet. Add an instance in the UI or mount .toml files into /config/instances."
+                )
             key = instance_id or self.default_instance_id
             if key not in self._instances:
                 raise KeyError(f"NetWorker instance '{key}' not found")
@@ -1104,7 +1108,7 @@ class InstanceManager:
         self,
         instance_id: str,
         display_name: str,
-        mock: bool = True,
+        mock: bool = False,
         mock_scenario: str = "default",
         networker_host: str = "localhost",
         networker_backend: str = "auto",
@@ -1313,13 +1317,32 @@ class InstanceManager:
 
     def fleet_health(self) -> tuple[int, dict[str, Any]]:
         """Aggregate health across all managed NetWorker instances (HTTP 503 if any is unhealthy)."""
+        instances = self.list_instances()
+        if not instances:
+            return 200, {
+                "status": "awaiting_configuration",
+                "version": __version__,
+                "db_backend": "postgresql" if self.db_url else "sqlite",
+                "default_instance": "",
+                "instance_count": 0,
+                "db_path": redact_dsn(self.db_url or str(self.data_dir)),
+                "default_mock": False,
+                "config_loaded": False,
+                "sqlite_ok": True,
+                "run_hung": False,
+                "db_recoveries_total": 0,
+                "issues": [],
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+                "instances": {},
+            }
+
         per_instance: dict[str, Any] = {}
         any_unhealthy = False
         any_degraded = False
         any_recovered = False
         total_recoveries = 0
 
-        for ctx in self.list_instances():
+        for ctx in instances:
             sc = ctx.perform_self_check()
             per_instance[ctx.instance_id] = sc
             total_recoveries += ctx.metrics.db_recoveries_total
@@ -1366,6 +1389,12 @@ class InstanceManager:
     def render_fleet_prometheus(self) -> str:
         """Render Prometheus metrics across all instances (labeled with `instance=...`) + default compat."""
         instances = self.list_instances()
+        if not instances:
+            return (
+                "# HELP smartworker_managed_instances Total isolated NetWorker instances managed.\n"
+                "# TYPE smartworker_managed_instances gauge\n"
+                "smartworker_managed_instances 0\n"
+            )
         if len(instances) == 1:
             # Single-instance mode: keep clean unlabeled metrics AND add labeled instance info gauge
             single = instances[0]

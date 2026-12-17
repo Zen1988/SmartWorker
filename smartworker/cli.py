@@ -276,15 +276,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         )
         return 1
 
-    default_mock: bool | None = None
-    if args.live:
-        default_mock = False
-    elif args.mock:
-        default_mock = True
-
-    multi_mock = args.multi_mock
-    if multi_mock is None and default_mock and not args.config and not args.instances_dir and not args.db:
-        multi_mock = True
+    default_mock: bool = bool(args.mock) and not bool(args.live)
+    multi_mock = bool(args.multi_mock) if args.multi_mock is not None else False
 
     asgi_app = create_app(
         config_path=args.config,

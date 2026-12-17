@@ -60,12 +60,30 @@
   }
 
   function isMockSelected() {
-    const val = $("select-backend-mode").value;
-    return val === "mock" || val === "mock_readonly_storm";
+    return Boolean(state.config && state.config.default_mock);
   }
 
-  function getMockScenario() {
-    return $("select-backend-mode").value === "mock_readonly_storm" ? "readonly_storm" : "default";
+  function hasActiveInstance() {
+    return Boolean(state.activeInstanceId && (state.instances || []).some((i) => i.instance_id === state.activeInstanceId));
+  }
+
+  function renderEmptyOnboardingState() {
+    $("active-target-label").textContent = "No NetWorker server configured";
+    $("run-meta-left").textContent = "Awaiting NetWorker server configuration.";
+    $("run-kpis").innerHTML = "";
+    $("incident-stack").innerHTML = "";
+    $("dd-grid").innerHTML = `
+      <div class="dd-card" style="grid-column:1 / -1;">
+        <h2 style="margin:0 0 8px;">Welcome to SmartWorker (Live Mode)</h2>
+        <p style="margin:0 0 10px;color:var(--ink-muted);">
+          No NetWorker servers are connected yet. Zero mock or sample data is loaded.
+        </p>
+        <p style="margin:0;font-size:13px;color:var(--ink-muted);">
+          Click <strong>+ Add Instance</strong> above to connect your NetWorker server, or mount per-instance
+          <code class="mono">.toml</code> files into <code class="mono">/config/instances</code> (see <code class="mono">config/smartworker.example.toml</code>).
+        </p>
+      </div>
+    `;
   }
 
   async function apiFetch(url, options = {}) {
@@ -86,6 +104,10 @@
 
   function renderInstanceTabs() {
     const wrap = $("instance-tabs");
+    if (!(state.instances || []).length) {
+      wrap.innerHTML = `<div class="mono" style="font-size:12.5px;color:var(--ink-subtle);padding:6px 4px;">No NetWorker servers connected yet &mdash; click <strong>+ Add Instance</strong></div>`;
+      return;
+    }
     wrap.innerHTML = (state.instances || []).map((inst) => {
       const isActive = inst.instance_id === state.activeInstanceId;
       let statusBadge = `<span class="badge badge-ok">OK</span>`;
@@ -116,22 +138,29 @@
       apiFetch("/api/v1/instances"),
     ]);
     state.instances = instResp.instances || [];
-    if (!state.activeInstanceId || !state.instances.some((i) => i.instance_id === state.activeInstanceId)) {
-      state.activeInstanceId = instResp.default_instance || (state.instances[0] && state.instances[0].instance_id) || "nw-prod-1";
+    if (!state.instances.length) {
+      state.activeInstanceId = null;
+    } else if (!state.activeInstanceId || !state.instances.some((i) => i.instance_id === state.activeInstanceId)) {
+      state.activeInstanceId = instResp.default_instance || state.instances[0].instance_id;
     }
     $("health-dot").classList.toggle("error", health.status === "unhealthy");
-    $("health-label").textContent = `Fleet ${health.status.toUpperCase()} · v${health.version} · ${health.instance_count} instance(s)`;
+    const dbTag = health.db_backend ? ` · ${health.db_backend.toUpperCase()}` : "";
+    $("health-label").textContent = `Fleet ${health.status.toUpperCase()} · v${health.version}${dbTag} · ${health.instance_count} instance(s)`;
     renderInstanceTabs();
   }
 
   async function loadActiveInstanceConfig() {
+    if (!hasActiveInstance()) {
+      state.config = null;
+      renderEmptyOnboardingState();
+      renderApiSnippets();
+      return;
+    }
     const cfg = await apiFetch(instUrl("/config"));
     state.config = cfg;
-    if (cfg.default_mock) {
-      $("select-backend-mode").value = cfg.mock_scenario === "readonly_storm" ? "mock_readonly_storm" : "mock";
-    } else {
-      $("select-backend-mode").value = "live";
-    }
+    const nwHost = (cfg.networker && cfg.networker.host) || "unconfigured";
+    const nwBackend = (cfg.networker && cfg.networker.backend) || "auto";
+    $("active-target-label").textContent = `${nwHost} (${nwBackend})`;
     $("input-source-high").value = cfg.steering.source_high_water_pct;
     $("input-target-elig").value = cfg.steering.target_eligible_max_pct;
     $("input-target-max").value = cfg.steering.target_max_after_move_pct;
@@ -145,13 +174,14 @@
     renderInstanceTabs();
     try {
       await loadActiveInstanceConfig();
-      await executeRun(false);
+      await Promise.all([refreshDbState(), refreshSelfHealthAndMetrics(), refreshAdminTab()]);
     } catch (err) {
       showToast(`Failed to switch instance: ${err.message}`);
     }
   }
 
   async function refreshDbState() {
+    if (!hasActiveInstance()) return;
     try {
       state.dbState = await apiFetch(instUrl("/state?limit=25"));
       renderStateTab();
@@ -161,18 +191,20 @@
   }
 
   async function executeRun(applyMode) {
+    if (!hasActiveInstance()) {
+      showToast("Connect a NetWorker server first (+ Add Instance or mount /config/instances/*.toml)");
+      return;
+    }
     if (state.running) return;
     state.running = true;
     $("btn-dry-run").disabled = true;
     $("btn-apply-open").disabled = true;
 
     try {
-      const mockMode = isMockSelected();
       const payload = {
         apply: applyMode,
         force: false,
-        mock: mockMode,
-        mock_scenario: mockMode ? getMockScenario() : null,
+        mock: isMockSelected(),
         overrides: getOverrides(),
       };
       const report = await apiFetch(instUrl("/runs"), {
@@ -837,6 +869,13 @@
   }
 
   async function refreshSelfHealthAndMetrics() {
+    if (!hasActiveInstance()) {
+      try {
+        const promResp = await fetch("/metrics").then((r) => r.text());
+        $("prom-metrics").textContent = promResp || "";
+      } catch (_) {}
+      return;
+    }
     try {
       const [metricsJson, promResp] = await Promise.all([
         apiFetch(instUrl("/metrics")),
@@ -995,17 +1034,15 @@
       btn.addEventListener("click", () => activateTab(btn.dataset.tab));
     });
 
-    $("select-backend-mode").addEventListener("change", () => {
-      renderApiSnippets();
-      if (isMockSelected()) {
-        executeRun(false);
-      }
-    });
     $("btn-dry-run").addEventListener("click", () => executeRun(false));
     $("btn-refresh-state").addEventListener("click", refreshDbState);
     $("btn-refresh-metrics").addEventListener("click", refreshSelfHealthAndMetrics);
 
     $("btn-run-all").addEventListener("click", async () => {
+      if (!(state.instances || []).length) {
+        showToast("No NetWorker servers configured yet");
+        return;
+      }
       try {
         $("btn-run-all").disabled = true;
         const res = await apiFetch("/api/v1/runs/all", {
@@ -1029,6 +1066,7 @@
     $("btn-add-instance-open").addEventListener("click", () => {
       $("new-inst-id").value = "";
       $("new-inst-name").value = "";
+      $("new-inst-host").value = "";
       $("add-instance-modal").classList.add("open");
     });
 
@@ -1039,35 +1077,34 @@
     $("btn-add-inst-save").addEventListener("click", async () => {
       const id = $("new-inst-id").value.trim();
       const name = $("new-inst-name").value.trim() || id;
-      const host = $("new-inst-host").value.trim() || "nw-server.corp.local";
-      const modeVal = $("new-inst-mode").value;
-      if (!id) {
-        showToast("Please enter an Instance ID (e.g. nw-prod-eu)");
+      const host = $("new-inst-host").value.trim();
+      const backend = $("new-inst-backend").value || "auto";
+      if (!id || !host) {
+        showToast("Please enter both Instance ID and NetWorker Host / FQDN");
         return;
       }
       try {
-        const isMock = modeVal !== "live";
-        const scenario = modeVal === "mock_readonly_storm" ? "readonly_storm" : "default";
         await apiFetch("/api/v1/instances", {
           method: "POST",
           body: JSON.stringify({
             instance_id: id,
             display_name: name,
-            mock: isMock,
-            mock_scenario: scenario,
+            mock: false,
             networker_host: host,
+            networker_backend: backend,
           }),
         });
         $("add-instance-modal").classList.remove("open");
         await refreshInstanceList();
         await selectInstance(id);
-        showToast(`Created isolated NetWorker instance '${id}'`);
+        showToast(`Connected NetWorker instance '${id}' (${host})`);
       } catch (err) {
         showToast(`Create failed: ${err.message}`);
       }
     });
 
     $("btn-self-check").addEventListener("click", async () => {
+      if (!hasActiveInstance()) { showToast("No NetWorker instance configured yet"); return; }
       try {
         const res = await apiFetch(instUrl("/self-check"), { method: "POST" });
         await Promise.all([refreshInstanceList(), refreshSelfHealthAndMetrics(), refreshDbState()]);
@@ -1078,6 +1115,7 @@
     });
 
     $("btn-reinit-db").addEventListener("click", async () => {
+      if (!hasActiveInstance()) { showToast("No NetWorker instance configured yet"); return; }
       try {
         const res = await apiFetch(instUrl("/self-heal/reinit-db"), { method: "POST" });
         await Promise.all([refreshInstanceList(), refreshSelfHealthAndMetrics(), refreshDbState()]);
@@ -1087,32 +1125,11 @@
       }
     });
 
-    $("btn-sim-corrupt").addEventListener("click", async () => {
-      try {
-        const res = await apiFetch(instUrl("/mock/corrupt-db"), { method: "POST" });
-        await Promise.all([refreshInstanceList(), refreshSelfHealthAndMetrics(), refreshDbState()]);
-        const sc = res.self_check_recovery || {};
-        showToast(`[${state.activeInstanceId}] Corruption auto-recovered! ${sc.bootstrap_resync_message || ""}`);
-      } catch (err) {
-        showToast(`Simulation failed: ${err.message}`);
-      }
-    });
-
-    $("btn-reset-mock").addEventListener("click", async () => {
-      try {
-        const scenario = getMockScenario();
-        await apiFetch(instUrl(`/mock/reset?scenario=${encodeURIComponent(scenario)}`), { method: "POST" });
-        showToast(`[${state.activeInstanceId}] Mock reset (${scenario})`);
-        await executeRun(false);
-      } catch (err) {
-        showToast(`Reset failed: ${err.message}`);
-      }
-    });
-
     $("btn-apply-open").addEventListener("click", () => {
-      const target = isMockSelected() ? "Mock Simulator" : "Configured Live NetWorker/DD Server";
+      if (!hasActiveInstance()) { showToast("No NetWorker instance configured yet"); return; }
+      const host = (state.config && state.config.networker && state.config.networker.host) || state.activeInstanceId;
       $("apply-modal-desc").textContent =
-        `Execute Apply on instance [${state.activeInstanceId}] (${target})? Approved transient retries, stale saveset purges, Cloud Tier moves, and cross-DD workflow steers will be applied and recorded in this instance's isolated SQLite DB.`;
+        `Execute Apply on live NetWorker instance [${state.activeInstanceId}] (${host})? Approved transient retries, stale saveset purges, Cloud Tier moves, and cross-DD workflow steers will be applied and recorded in persistent storage.`;
       $("apply-modal").classList.add("open");
     });
 
@@ -1349,34 +1366,36 @@
   }
 
   async function refreshAdminTab() {
-    // Load Alert Config
-    try {
-      const ac = await apiFetch(instUrl("/alerts/config"));
-      const a = ac.alerts || {};
-      $("alert-enabled").value = String(Boolean(a.enabled));
-      $("alert-smtp-host").value = a.smtp_host || "smtp.corp.local";
-      $("alert-smtp-port").value = a.smtp_port || 587;
-      $("alert-to").value = (a.to_addrs || []).join(", ");
-      $("alert-suppress-fp").value = String(a.suppress_false_positives !== false);
-    } catch (_) {}
+    if (hasActiveInstance()) {
+      // Load Alert Config
+      try {
+        const ac = await apiFetch(instUrl("/alerts/config"));
+        const a = ac.alerts || {};
+        $("alert-enabled").value = String(Boolean(a.enabled));
+        $("alert-smtp-host").value = a.smtp_host || "smtp.corp.local";
+        $("alert-smtp-port").value = a.smtp_port || 587;
+        $("alert-to").value = (a.to_addrs || []).join(", ");
+        $("alert-suppress-fp").value = String(a.suppress_false_positives !== false);
+      } catch (_) {}
 
-    // Load RFC 5424 Syslog Config
-    try {
-      const sc = await apiFetch(instUrl("/syslog/config"));
-      const s = sc.syslog || {};
-      $("syslog-enabled").value = String(Boolean(s.enabled));
-      $("syslog-host").value = s.host || "127.0.0.1";
-      $("syslog-port").value = s.port || 514;
-      $("syslog-proto").value = s.protocol || "udp";
-      $("syslog-framing").value = s.tcp_framing || "octet";
-      $("syslog-severity").value = s.min_severity || "info";
-    } catch (_) {}
+      // Load RFC 5424 Syslog Config
+      try {
+        const sc = await apiFetch(instUrl("/syslog/config"));
+        const s = sc.syslog || {};
+        $("syslog-enabled").value = String(Boolean(s.enabled));
+        $("syslog-host").value = s.host || "127.0.0.1";
+        $("syslog-port").value = s.port || 514;
+        $("syslog-proto").value = s.protocol || "udp";
+        $("syslog-framing").value = s.tcp_framing || "octet";
+        $("syslog-severity").value = s.min_severity || "info";
+      } catch (_) {}
 
-    // Load Startup Login & Monitoring Poller Config/Status
-    try {
-      const mc = await apiFetch(instUrl("/monitoring/config"));
-      renderMonitoringStatus(mc);
-    } catch (_) {}
+      // Load Startup Login & Monitoring Poller Config/Status
+      try {
+        const mc = await apiFetch(instUrl("/monitoring/config"));
+        renderMonitoringStatus(mc);
+      } catch (_) {}
+    }
 
     // Load RBAC Users, Vault & Audit Log (requires admin permission)
     try {
@@ -1970,7 +1989,14 @@
     await refreshInstanceList();
     await loadActiveInstanceConfig();
     await Promise.all([refreshCliCatalog(), refreshAdminTab()]);
-    await executeRun(false);
+    if (hasActiveInstance()) {
+      await Promise.all([refreshDbState(), refreshSelfHealthAndMetrics()]);
+      // Load latest historical run if one exists in persistent DB; never fabricate mock runs
+      const runs = (state.dbState && state.dbState.recent_runs) || [];
+      if (runs.length && runs[0].run_id) {
+        await loadHistoricalRun(runs[0].run_id);
+      }
+    }
   }
 
   init();

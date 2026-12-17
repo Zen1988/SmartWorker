@@ -49,9 +49,8 @@ services:
       SMARTWORKER_AUTH_ENABLED: "true"
       SMARTWORKER_ADMIN_PASSWORD: "${SMARTWORKER_ADMIN_PASSWORD:-ChangeMe_Admin1!}"
       SMARTWORKER_CYBERARK_TOKEN: "${SMARTWORKER_CYBERARK_TOKEN:-ChangeMe_CyberArkToken}"
-      SMARTWORKER_MOCK: "${SMARTWORKER_MOCK:-true}"
-      SMARTWORKER_MULTI_MOCK: "${SMARTWORKER_MULTI_MOCK:-true}"
-    # Uncomment for live NetWorker mode:
+      SMARTWORKER_MOCK: "false"
+    # Uncomment to mount per-instance NetWorker .toml configs:
     # volumes:
     #   - ./instances:/config/instances:ro,Z
 
@@ -70,8 +69,7 @@ services:
       SMARTWORKER_AUTH_ENABLED: "true"
       SMARTWORKER_ADMIN_PASSWORD: "${SMARTWORKER_ADMIN_PASSWORD:-ChangeMe_Admin1!}"
       SMARTWORKER_CYBERARK_TOKEN: "${SMARTWORKER_CYBERARK_TOKEN:-ChangeMe_CyberArkToken}"
-      SMARTWORKER_MOCK: "${SMARTWORKER_MOCK:-true}"
-      SMARTWORKER_MULTI_MOCK: "${SMARTWORKER_MULTI_MOCK:-true}"
+      SMARTWORKER_MOCK: "false"
     # Uncomment for live NetWorker mode:
     # volumes:
     #   - ./instances:/config/instances:ro,Z

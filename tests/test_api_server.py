@@ -123,5 +123,51 @@ class TestApiServer(unittest.TestCase):
         self.assertEqual(reset["stale_savesets"], 3)
 
 
+class TestCleanLiveDefaultBoot(unittest.TestCase):
+    """Verify default container/server boot has ZERO mock data, zero fake instances, and clean live UI."""
+
+    def test_default_create_app_boots_clean_with_zero_mock_data(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            port = _find_free_port()
+            base_url = f"http://127.0.0.1:{port}"
+            app = create_app(data_dir=td, self_check_interval_sec=0.0)
+            server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            try:
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    try:
+                        with urllib.request.urlopen(f"{base_url}/healthz", timeout=1) as resp:
+                            if resp.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.05)
+
+                with urllib.request.urlopen(f"{base_url}/healthz", timeout=5) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(health["status"], "awaiting_configuration")
+                self.assertEqual(health["instance_count"], 0)
+                self.assertFalse(health["default_mock"])
+
+                with urllib.request.urlopen(f"{base_url}/api/v1/instances", timeout=5) as resp:
+                    insts = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(insts["instances"], [])
+
+                with urllib.request.urlopen(f"{base_url}/metrics", timeout=5) as resp:
+                    metrics = resp.read().decode("utf-8")
+                self.assertIn("smartworker_managed_instances 0", metrics)
+
+                with urllib.request.urlopen(f"{base_url}/", timeout=5) as resp:
+                    html = resp.read().decode("utf-8")
+                self.assertNotIn("btn-reset-mock", html)
+                self.assertNotIn("btn-sim-corrupt", html)
+                self.assertNotIn("select-backend-mode", html)
+                self.assertNotIn("Mock: Capacity Pressure", html)
+            finally:
+                server.should_exit = True
+                thread.join(timeout=5.0)
+
+
 if __name__ == "__main__":
     unittest.main()

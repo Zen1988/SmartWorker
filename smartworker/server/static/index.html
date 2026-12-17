@@ -32,9 +32,6 @@
         <button id="btn-auth-open" class="btn btn-secondary btn-sm" type="button">
           Sign In / Switch User
         </button>
-        <button id="btn-reset-mock" class="btn btn-secondary btn-sm" type="button" title="Reset in-memory mock simulator state">
-          Reset Mock
-        </button>
         <a id="link-metrics" class="btn btn-secondary btn-sm" href="/metrics" target="_blank" rel="noopener">
           Prometheus /metrics
         </a>
@@ -64,12 +61,10 @@
       <div class="control-row">
         <div class="control-group">
           <div class="field">
-            <label for="select-backend-mode">Target Environment</label>
-            <select id="select-backend-mode" style="width:230px;">
-              <option value="mock">Mock: Capacity Pressure</option>
-              <option value="mock_readonly_storm">Mock: DD Read-Only + Zombie Storm</option>
-              <option value="live">Configured Server (TOML)</option>
-            </select>
+            <label>Active NetWorker Server</label>
+            <div id="active-target-label" class="mono" style="padding:7px 10px;background:var(--surface-muted);border:1px solid var(--border);border-radius:var(--radius-sm);font-size:12.5px;min-width:210px;">
+              Not configured yet
+            </div>
           </div>
           <div class="field">
             <label for="input-source-high">Source Trigger %</label>
@@ -583,7 +578,6 @@
             <div class="self-actions">
               <button id="btn-self-check" class="btn btn-secondary btn-sm" type="button">Run Self-Healthcheck</button>
               <button id="btn-reinit-db" class="btn btn-secondary btn-sm" type="button">Reinit DB &amp; Pull Live Data</button>
-              <button id="btn-sim-corrupt" class="btn btn-danger btn-sm" type="button" title="Mock mode only: corrupt SQLite file and watch automatic recovery">Simulate DB Corruption</button>
             </div>
           </div>
           <div id="self-kpis" class="health-kpi-grid"></div>
@@ -640,33 +634,33 @@
   <!-- Add New NetWorker Instance Modal -->
   <div id="add-instance-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="add-inst-title">
     <div class="modal">
-      <h3 id="add-inst-title">Register Isolated NetWorker Instance</h3>
-      <p>Each NetWorker instance gets its own isolated SQLite database, thresholds, watchdog, and Prometheus labels.</p>
+      <h3 id="add-inst-title">Connect Live NetWorker Instance</h3>
+      <p>Each NetWorker server gets its own isolated database/PostgreSQL schema, thresholds, watchdog, and Prometheus labels.</p>
       <div class="form-grid">
         <div class="field">
           <label for="new-inst-id">Instance ID</label>
-          <input id="new-inst-id" type="text" placeholder="nw-prod-eu" />
+          <input id="new-inst-id" type="text" placeholder="nw-prod-sg" />
         </div>
         <div class="field">
           <label for="new-inst-name">Display Name</label>
-          <input id="new-inst-name" type="text" placeholder="Prod EU NetWorker" />
+          <input id="new-inst-name" type="text" placeholder="Prod SG NetWorker" />
         </div>
         <div class="field">
-          <label for="new-inst-host">NetWorker Host</label>
-          <input id="new-inst-host" type="text" value="nw-eu.corp.local" />
+          <label for="new-inst-host">NetWorker Host / FQDN</label>
+          <input id="new-inst-host" type="text" placeholder="nw-sg-01.corp.local" />
         </div>
         <div class="field">
-          <label for="new-inst-mode">Mode</label>
-          <select id="new-inst-mode">
-            <option value="mock_default">Mock: Capacity Pressure</option>
-            <option value="mock_readonly_storm">Mock: Read-Only + Zombie Storm</option>
-            <option value="live">Live Server (REST/CLI)</option>
+          <label for="new-inst-backend">Adapter Backend</label>
+          <select id="new-inst-backend">
+            <option value="auto" selected>Auto (REST :9090 &rarr; CLI/SSH Fallback)</option>
+            <option value="rest">NetWorker REST API (:9090)</option>
+            <option value="cli">NetWorker CLI / SSH</option>
           </select>
         </div>
       </div>
       <div class="modal-actions">
         <button id="btn-add-inst-cancel" class="btn btn-secondary" type="button">Cancel</button>
-        <button id="btn-add-inst-save" class="btn btn-primary" type="button">Create Instance</button>
+        <button id="btn-add-inst-save" class="btn btn-primary" type="button">Connect Instance</button>
       </div>
     </div>
   </div>

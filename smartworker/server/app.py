@@ -97,8 +97,8 @@ class CreateInstanceRequest(BaseModel):
 
     instance_id: str = Field(..., description="Unique slug e.g. 'nw-prod-sg' or 'nw-db-cluster'")
     display_name: str = Field(default="", description="Human-readable instance label")
-    mock: bool = Field(default=True, description="True to run this instance with its own mock simulator")
-    mock_scenario: str = Field(default="default", description="'default' or 'readonly_storm'")
+    mock: bool = Field(default=False, description="False (default) connects to a real NetWorker server; True is test-only")
+    mock_scenario: str = Field(default="default", description="Test-only scenario ('default' or 'readonly_storm')")
     networker_host: str = Field(default="nw-server.corp.local")
     networker_backend: str = Field(default="auto", description="auto | rest | cli | mock")
     data_domains: list[DataDomainSpec] = Field(default_factory=list)
@@ -343,9 +343,7 @@ def create_app(
     )
 
     if default_mock is None:
-        raw_mock = os.environ.get(
-            "SMARTWORKER_MOCK", "true" if (not env_cfg and not env_instances_dir) else "false"
-        ).lower()
+        raw_mock = os.environ.get("SMARTWORKER_MOCK", "false").lower()
         default_mock = raw_mock in ("1", "true", "yes", "on")
 
     if multi_mock is None:
@@ -391,53 +389,22 @@ def create_app(
     if env_instances_dir:
         loaded_from_dir = manager.load_instances_dir(env_instances_dir)
 
-    # 1b. Restore any previously registered NetWorker instances from shared PostgreSQL/DB registry
+    # 1b. Restore any previously registered NetWorker instances from shared PostgreSQL/SQLite registry
     #     so patched or newly scaled-out SmartWorker replicas recover all tenants automatically!
-    restored_from_db = manager.restore_persisted_instances() if (resolved_db_url and is_postgres_dsn(resolved_db_url)) else 0
+    restored_from_db = manager.restore_persisted_instances()
 
-    # 2. Otherwise initialize either multi-mock demo fleet or single primary instance
+    # 2. Load explicit single TOML config if provided (`SMARTWORKER_CONFIG`), OR opt-in test mock instances.
+    #    In clean production mode with no config yet, boot cleanly with 0 instances (no fake/mock data!).
     if loaded_from_dir == 0 and restored_from_db == 0:
-        if multi_mock and default_mock and not env_cfg:
-            # Boot 2 isolated mock NetWorker instances (each with its own SQLite DB or PG schema!)
-            base1 = SmartWorkerConfig(
-                db_path=resolved_db_url or str(Path(env_data_dir) / "instances" / "nw-prod-1" / "smartworker.db")
-            )
-            base1.networker.host = "nw-prod-dc1.corp.local"
-            manager.register(
-                InstanceContext(
-                    instance_id="nw-prod-1",
-                    display_name="NetWorker Prod DC1 (Capacity & Cloud Tier)",
-                    base_config=base1,
-                    default_mock=True,
-                    mock_scenario="default",
-                    max_run_duration_sec=max_run_duration_sec,
-                ),
-                make_default=True,
-            )
-
-            base2 = SmartWorkerConfig(
-                db_path=resolved_db_url or str(Path(env_data_dir) / "instances" / "nw-prod-2" / "smartworker.db")
-            )
-            base2.networker.host = "nw-prod-dc2.corp.local"
-            manager.register(
-                InstanceContext(
-                    instance_id="nw-prod-2",
-                    display_name="NetWorker Prod DC2 (Read-Only + Zombie Storm)",
-                    base_config=base2,
-                    default_mock=True,
-                    mock_scenario="readonly_storm",
-                    max_run_duration_sec=max_run_duration_sec,
-                )
-            )
-        else:
-            cfg = load_config(env_cfg) if env_cfg else SmartWorkerConfig()
+        if env_cfg:
+            cfg = load_config(env_cfg)
             if env_db:
                 cfg.db_path = env_db
-            primary_id = Path(env_cfg).stem if env_cfg else "nw-prod-1"
+            primary_id = Path(env_cfg).stem
             manager.register(
                 InstanceContext(
                     instance_id=primary_id,
-                    display_name=f"NetWorker ({cfg.networker.host})" if env_cfg else "NetWorker Prod DC1",
+                    display_name=f"NetWorker ({cfg.networker.host})",
                     base_config=cfg,
                     default_mock=default_mock,
                     mock_scenario="default",
@@ -446,6 +413,54 @@ def create_app(
                 ),
                 make_default=True,
             )
+        elif default_mock:
+            if multi_mock:
+                # Test-only: boot 2 isolated mock NetWorker instances
+                base1 = SmartWorkerConfig(
+                    db_path=resolved_db_url or str(Path(env_data_dir) / "instances" / "nw-prod-1" / "smartworker.db")
+                )
+                base1.networker.host = "nw-prod-dc1.corp.local"
+                manager.register(
+                    InstanceContext(
+                        instance_id="nw-prod-1",
+                        display_name="NetWorker Prod DC1 (Capacity & Cloud Tier)",
+                        base_config=base1,
+                        default_mock=True,
+                        mock_scenario="default",
+                        max_run_duration_sec=max_run_duration_sec,
+                    ),
+                    make_default=True,
+                )
+
+                base2 = SmartWorkerConfig(
+                    db_path=resolved_db_url or str(Path(env_data_dir) / "instances" / "nw-prod-2" / "smartworker.db")
+                )
+                base2.networker.host = "nw-prod-dc2.corp.local"
+                manager.register(
+                    InstanceContext(
+                        instance_id="nw-prod-2",
+                        display_name="NetWorker Prod DC2 (Read-Only + Zombie Storm)",
+                        base_config=base2,
+                        default_mock=True,
+                        mock_scenario="readonly_storm",
+                        max_run_duration_sec=max_run_duration_sec,
+                    )
+                )
+            else:
+                cfg = SmartWorkerConfig()
+                if env_db:
+                    cfg.db_path = env_db
+                manager.register(
+                    InstanceContext(
+                        instance_id="nw-prod-1",
+                        display_name="NetWorker Prod DC1",
+                        base_config=cfg,
+                        default_mock=True,
+                        mock_scenario="default",
+                        max_run_duration_sec=max_run_duration_sec,
+                    ),
+                    make_default=True,
+                )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -461,16 +476,16 @@ def create_app(
         lifespan=lifespan,
         description=(
             "Multi-tenant, stateful, deterministic Dell EMC NetWorker & Data Domain operations engine: "
-            "isolated per-instance SQLite DBs & configs, 3-tier capacity relief (stale cleanup, Cloud Tier offload, "
+            "isolated per-instance DBs (SQLite or HA PostgreSQL), 3-tier capacity relief (stale cleanup, Cloud Tier offload, "
             "cross-DD steering), smart auto-retry, growth anomaly drill-down, read-only/zombie incident detection, "
-            "self-health watchdog, SQLite corruption auto-recovery, and Prometheus /metrics."
+            "self-health watchdog, and Prometheus /metrics."
         ),
     )
     app.state.manager = manager
     app.state.auth_store = auth_store
     app.state.auth_enabled = bool(auth_enabled)
-    # Backwards-compatible alias pointing to the default InstanceContext
-    app.state.ctx = manager.get()
+    # Backwards-compatible alias pointing to the default InstanceContext (or None before first instance is added)
+    app.state.ctx = manager.get() if manager.list_instances() else None
 
     def _extract_token(request: Request) -> str | None:
         auth_hdr = request.headers.get("authorization", "")
