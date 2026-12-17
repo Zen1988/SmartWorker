@@ -8,6 +8,7 @@ from datetime import datetime
 
 from smartworker.models import (
     ActiveJob,
+    BackupJobOutcome,
     CloudTierCandidate,
     DataDomainStatus,
     FailedJob,
@@ -113,6 +114,19 @@ class NetWorkerAdapter(ABC):
         """Start an immediate Full backup run for a workflow (e.g. when < 2 full copies exist on disk)."""
         raise AdapterError(f"{self.backend_name} adapter does not implement trigger_full_backup")
 
+    def verify_login(self) -> tuple[bool, str]:
+        """Authenticate / verify active connectivity to NetWorker (used by startup/periodic poller)."""
+        self.count_active_jobs()
+        return True, f"Authenticated & verified NetWorker connectivity ({self.backend_name})"
+
+    def list_recent_backup_outcomes(self, since: datetime) -> list[BackupJobOutcome]:
+        """Return recent succeeded & failed backup jobs for actual file-size/timestamp verification."""
+        return []
+
+    def list_recent_savesets_all_levels(self, since: datetime) -> list[SavesetRecord]:
+        """Return all saveset levels (full + incr + logs) since `since` for 14-day policy trending."""
+        return self.list_recent_full_savesets(since)
+
 
 class DataDomainAdapter(ABC):
     """Interface to query telemetry and trigger maintenance on a single Data Domain appliance."""
@@ -217,6 +231,15 @@ class FallbackNetWorkerAdapter(NetWorkerAdapter):
         self, policy_name: str, workflow_name: str, action_name: str = "backup"
     ) -> tuple[bool, str]:
         return self._call("trigger_full_backup", policy_name, workflow_name, action_name)
+
+    def verify_login(self) -> tuple[bool, str]:
+        return self._call("verify_login")
+
+    def list_recent_backup_outcomes(self, since: datetime) -> list[BackupJobOutcome]:
+        return self._call("list_recent_backup_outcomes", since)
+
+    def list_recent_savesets_all_levels(self, since: datetime) -> list[SavesetRecord]:
+        return self._call("list_recent_savesets_all_levels", since)
 
 
 class FallbackDataDomainAdapter(DataDomainAdapter):

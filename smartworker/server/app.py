@@ -249,6 +249,44 @@ class TriggerAlertRequest(BaseModel):
     mock: bool | None = Field(default=None)
 
 
+class SyslogConfigUpdateRequest(BaseModel):
+    """Toggle and configure IETF RFC 5424 syslog forwarding (UDP/TCP/TLS)."""
+
+    enabled: bool | None = None
+    host: str | None = None
+    port: int | None = Field(default=None, ge=1, le=65535)
+    protocol: str | None = Field(default=None, description="udp | tcp | tls")
+    tcp_framing: str | None = Field(default=None, description="octet (RFC 6587) | newline")
+    facility: int | None = Field(default=None, ge=0, le=23)
+    app_name: str | None = None
+    enterprise_id: int | None = Field(default=None, ge=1)
+    verify_ssl: bool | None = None
+    min_severity: str | None = Field(default=None, description="emerg | alert | crit | err | warning | notice | info | debug")
+
+
+class SyslogTestRequest(BaseModel):
+    dry_run: bool = Field(default=False, description="True formats RFC 5424 wire string without opening socket")
+    message: str | None = Field(default=None)
+    severity: str = Field(default="info")
+
+
+class MonitoringConfigUpdateRequest(BaseModel):
+    """Configure startup NetWorker login, periodic monitoring polling, and 4-quadrant file verification."""
+
+    enabled: bool | None = None
+    login_on_startup: bool | None = None
+    poll_interval_minutes: int | None = Field(default=None, ge=0, le=1440)
+    trend_window_days: int | None = Field(default=None, ge=1, le=90)
+    verify_backup_files: bool | None = None
+    verification_lookback_hours: int | None = Field(default=None, ge=1, le=168)
+    emit_syslog_on_poll: bool | None = None
+    send_daily_email_on_poll: bool | None = None
+
+
+class PollNowRequest(BaseModel):
+    mock: bool | None = Field(default=None)
+
+
 def _resolve_instance(manager: InstanceManager, instance_id: str | None) -> InstanceContext:
     try:
         return manager.get(instance_id)
@@ -1184,6 +1222,119 @@ def create_app(
             )
         return res
 
+    # ---- 14-Day Policy/Tenant Trends, 4-Quadrant Backup Verification, RFC 5424 Syslog & Polling ----
+
+    @app.get("/api/v1/trends/tenants", tags=["Trends & Verification"])
+    def get_fleet_tenant_trends(
+        request: Request,
+        days: int = Query(default=14, ge=1, le=90),
+    ) -> dict[str, Any]:
+        """2-week (14-day) tenant / backup schedule size dashboard across all managed NetWorker instances."""
+        _require_perm(request, "dashboard:read")
+        return manager.get_fleet_tenant_trends(days=days)
+
+    @app.get("/api/v1/instances/{instance_id}/trends/policies", tags=["Trends & Verification"])
+    def get_instance_policy_trends(
+        instance_id: str,
+        request: Request,
+        days: int = Query(default=14, ge=1, le=90),
+        mock: bool | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """14-day policy backup size trend + 4-quadrant file-size/timestamp backup verification for one instance."""
+        _require_perm(request, "dashboard:read")
+        return _resolve_instance(manager, instance_id).get_policy_trends(days=days, mock=mock)
+
+    @app.get("/api/v1/instances/{instance_id}/syslog/config", tags=["Syslog (RFC 5424)"])
+    def get_instance_syslog_config(instance_id: str, request: Request) -> dict[str, Any]:
+        _require_perm(request, "dashboard:read")
+        ctx = _resolve_instance(manager, instance_id)
+        return {"instance_id": instance_id, "syslog": ctx.get_sanitized_config()["syslog"]}
+
+    @app.put("/api/v1/instances/{instance_id}/syslog/config", tags=["Syslog (RFC 5424)"])
+    def update_instance_syslog_config(
+        instance_id: str, req: SyslogConfigUpdateRequest, request: Request
+    ) -> dict[str, Any]:
+        actor = _require_perm(request, "users:manage")
+        ctx = _resolve_instance(manager, instance_id)
+        updated = ctx.update_syslog_config(req.model_dump(exclude_none=True))
+        auth_store.audit(
+            actor.username,
+            actor.role,
+            "SYSLOG_CONFIG_UPDATE",
+            instance_id,
+            "success",
+            actor.source,
+            f"enabled={updated['enabled']}, target={updated['protocol']}://{updated['host']}:{updated['port']}",
+        )
+        return {"instance_id": instance_id, "syslog": updated}
+
+    @app.post("/api/v1/instances/{instance_id}/syslog/test", tags=["Syslog (RFC 5424)"])
+    def test_instance_syslog(
+        instance_id: str, req: SyslogTestRequest, request: Request
+    ) -> dict[str, Any]:
+        actor = _require_perm(request, "dashboard:read" if req.dry_run else "users:manage")
+        ctx = _resolve_instance(manager, instance_id)
+        res = ctx.test_syslog(dry_run=req.dry_run, message=req.message, severity=req.severity)
+        if not req.dry_run:
+            auth_store.audit(
+                actor.username,
+                actor.role,
+                "SYSLOG_TEST",
+                instance_id,
+                "success" if res["ok"] else "failure",
+                actor.source,
+                res["reason"],
+            )
+        return res
+
+    @app.get("/api/v1/instances/{instance_id}/monitoring/config", tags=["Monitoring & Polling"])
+    def get_instance_monitoring_config(instance_id: str, request: Request) -> dict[str, Any]:
+        _require_perm(request, "dashboard:read")
+        return _resolve_instance(manager, instance_id).get_monitoring_status()
+
+    @app.put("/api/v1/instances/{instance_id}/monitoring/config", tags=["Monitoring & Polling"])
+    def update_instance_monitoring_config(
+        instance_id: str, req: MonitoringConfigUpdateRequest, request: Request
+    ) -> dict[str, Any]:
+        actor = _require_perm(request, "users:manage")
+        ctx = _resolve_instance(manager, instance_id)
+        updated = ctx.update_monitoring_config(req.model_dump(exclude_none=True))
+        auth_store.audit(
+            actor.username,
+            actor.role,
+            "MONITORING_CONFIG_UPDATE",
+            instance_id,
+            "success",
+            actor.source,
+            f"enabled={updated['config']['enabled']}, login_on_startup={updated['config']['login_on_startup']}, poll={updated['config']['poll_interval_minutes']}m",
+        )
+        return updated
+
+    @app.post("/api/v1/instances/{instance_id}/monitoring/poll-now", tags=["Monitoring & Polling"])
+    def poll_instance_monitoring_now(
+        instance_id: str,
+        request: Request,
+        req: PollNowRequest | None = None,
+    ) -> dict[str, Any]:
+        """Verify NetWorker login and execute one read-only monitoring & file-verification poll immediately."""
+        actor = _require_perm(request, "runs:dry_run")
+        ctx = _resolve_instance(manager, instance_id)
+        vault_smtp_pwd = auth_store.get_vault_secret_plaintext(f"{instance_id}:smtp")
+        res = ctx.poll_monitoring_once(
+            mock=req.mock if req else None,
+            smtp_password_override=vault_smtp_pwd,
+        )
+        auth_store.audit(
+            actor.username,
+            actor.role,
+            "MONITORING_POLL_NOW",
+            instance_id,
+            "success" if res["login_ok"] else "failure",
+            actor.source,
+            res["login_message"],
+        )
+        return res
+
     # ---- Backwards-Compatible Default-Instance Endpoints (optional `?instance=<id>`) ----
 
     @app.get("/api/v1/config", tags=["Configuration"])
@@ -1297,6 +1448,61 @@ def create_app(
         instance: str | None = Query(default=None),
     ) -> dict[str, Any]:
         return reset_instance_mock(_resolve_instance(manager, instance).instance_id, request, scenario=scenario)
+
+    @app.get("/api/v1/trends/policies", tags=["Trends & Verification"])
+    def get_policy_trends_default(
+        request: Request,
+        days: int = Query(default=14, ge=1, le=90),
+        instance: str | None = Query(default=None),
+        mock: bool | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return get_instance_policy_trends(
+            _resolve_instance(manager, instance).instance_id, request, days=days, mock=mock
+        )
+
+    @app.get("/api/v1/syslog/config", tags=["Syslog (RFC 5424)"])
+    def get_syslog_config_default(
+        request: Request, instance: str | None = Query(default=None)
+    ) -> dict[str, Any]:
+        return get_instance_syslog_config(_resolve_instance(manager, instance).instance_id, request)
+
+    @app.put("/api/v1/syslog/config", tags=["Syslog (RFC 5424)"])
+    def update_syslog_config_default(
+        req: SyslogConfigUpdateRequest,
+        request: Request,
+        instance: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return update_instance_syslog_config(_resolve_instance(manager, instance).instance_id, req, request)
+
+    @app.post("/api/v1/syslog/test", tags=["Syslog (RFC 5424)"])
+    def test_syslog_default(
+        req: SyslogTestRequest,
+        request: Request,
+        instance: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return test_instance_syslog(_resolve_instance(manager, instance).instance_id, req, request)
+
+    @app.get("/api/v1/monitoring/config", tags=["Monitoring & Polling"])
+    def get_monitoring_config_default(
+        request: Request, instance: str | None = Query(default=None)
+    ) -> dict[str, Any]:
+        return get_instance_monitoring_config(_resolve_instance(manager, instance).instance_id, request)
+
+    @app.put("/api/v1/monitoring/config", tags=["Monitoring & Polling"])
+    def update_monitoring_config_default(
+        req: MonitoringConfigUpdateRequest,
+        request: Request,
+        instance: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return update_instance_monitoring_config(_resolve_instance(manager, instance).instance_id, req, request)
+
+    @app.post("/api/v1/monitoring/poll-now", tags=["Monitoring & Polling"])
+    def poll_monitoring_now_default(
+        request: Request,
+        req: PollNowRequest | None = None,
+        instance: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return poll_instance_monitoring_now(_resolve_instance(manager, instance).instance_id, request, req=req)
 
     @app.post("/api/v1/mock/corrupt-db", tags=["Simulator"])
     def simulate_corrupt_db(request: Request, instance: str | None = Query(default=None)) -> dict[str, Any]:

@@ -504,6 +504,83 @@ class OnboardingPlan:
 
 
 @dataclass(slots=True)
+class BackupJobOutcome:
+    """A recent completed NetWorker backup job (succeeded or failed) for file-level truth verification."""
+
+    job_id: str
+    policy_name: str
+    workflow_name: str
+    action_name: str
+    client: str
+    saveset_name: str
+    nw_status: str  # success | failed
+    completed_at: datetime
+    ssid: str = ""
+    level: str = "incr"
+    reported_size_gib: float = 0.0
+    error_message: str = ""
+
+
+@dataclass(slots=True)
+class BackupVerificationResult:
+    """4-quadrant verification cross-checking NetWorker reported status against actual file size & timestamp.
+
+    Verdicts:
+      - CONFIRMED_SUCCESS         (OK)       : NW=success AND non-zero file(s) with timestamp found
+      - WARN_SUCCESS_NO_FILE      (WARNING)  : NW=success BUT no file or 0 bytes (warn, may be empty incr or false positive)
+      - WARN_FAIL_BUT_FILE_EXISTS (WARNING)  : NW=failed  BUT non-zero file(s) exist (warn, may be partial or post-script fail)
+      - CONFIRMED_ISSUE           (CRITICAL) : NW=failed  AND no file / 0 bytes (confirmed real backup failure!)
+    """
+
+    job_id: str
+    policy_name: str
+    workflow_name: str
+    client: str
+    saveset_name: str
+    ssid: str
+    nw_reported_status: str  # success | failed
+    file_count: int
+    nonzero_file_count: int
+    total_file_bytes: int
+    latest_file_timestamp: datetime | None
+    backup_timestamp: datetime
+    has_valid_nonzero_file: bool
+    verdict: str  # CONFIRMED_SUCCESS | WARN_SUCCESS_NO_FILE | WARN_FAIL_BUT_FILE_EXISTS | CONFIRMED_ISSUE
+    severity: str  # OK | WARNING | CRITICAL
+    summary: str
+    sample_files: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class PolicyTrendDayPoint:
+    """Single day bucket for 14-day policy backup size trending."""
+
+    date: str  # YYYY-MM-DD
+    logical_gib: float
+    post_comp_gib: float
+    backup_count: int
+
+
+@dataclass(slots=True)
+class PolicyTrendSummary:
+    """14-day (2-week) backup size trend summary for one NetWorker Protection Policy."""
+
+    policy_name: str
+    workflows: list[str]
+    clients_count: int
+    schedule_count: int
+    days_window: int
+    latest_day_logical_gib: float
+    avg_daily_logical_gib: float
+    peak_daily_logical_gib: float
+    total_window_logical_gib: float
+    total_window_post_comp_gib: float
+    delta_pct_vs_avg: float
+    trend_direction: str  # up | down | stable
+    daily_points: list[PolicyTrendDayPoint] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class DataDomainProjection:
     """Before vs. Projected After summary for one Data Domain."""
 
@@ -555,6 +632,8 @@ class RunReport:
     schedule_conflicts: list[ScheduleConflict] = field(default_factory=list)
     schedule_merge_suggestions: list[ScheduleMergeSuggestion] = field(default_factory=list)
     schedule_gaps: list[ScheduleGap] = field(default_factory=list)
+    backup_verifications: list[BackupVerificationResult] = field(default_factory=list)
+    policy_trends: list[PolicyTrendSummary] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize run report to JSON-compatible dictionary."""

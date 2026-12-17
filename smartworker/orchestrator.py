@@ -16,7 +16,9 @@ from smartworker.engines.reconciler import reconcile_state
 from smartworker.engines.retry_engine import evaluate_and_retry_jobs
 from smartworker.engines.schedule_engine import audit_schedules
 from smartworker.engines.steering_engine import evaluate_and_steer
+from smartworker.engines.verification_engine import compute_policy_trends, verify_backup_outcomes
 from smartworker.models import RunReport, SavesetRecord, WorkflowTree
+from smartworker.syslog_emitter import SyslogEmitter
 
 
 def _enrich_workflow_sizes(
@@ -244,6 +246,26 @@ class SmartWorkerOrchestrator:
         if steering_evals:
             self.store.record_steering_decisions(run_id, mode, now_dt, steering_evals)
 
+        # 8. 4-Quadrant Backup File-Size & Timestamp Verification (never trust NW status alone)
+        backup_verifications = []
+        if self.cfg.monitoring.verify_backup_files:
+            verify_since = now_dt - timedelta(hours=self.cfg.monitoring.verification_lookback_hours)
+            outcomes = self.nw.list_recent_backup_outcomes(since=verify_since)
+            if outcomes:
+                backup_verifications = verify_backup_outcomes(self.nw, outcomes, now=now_dt)
+
+        # 9. 14-Day (2-Week) Policy Backup Size Trending
+        trend_days = max(1, int(self.cfg.monitoring.trend_window_days))
+        trend_since = now_dt - timedelta(days=trend_days)
+        all_level_savesets = self.nw.list_recent_savesets_all_levels(since=trend_since)
+        policy_trends = compute_policy_trends(
+            savesets=all_level_savesets or full_savesets,
+            schedules=workflow_schedules,
+            days=trend_days,
+            now=now_dt,
+            default_comp_ratio=self.cfg.steering.cold_start_local_comp_ratio,
+        )
+
         completed_at = datetime.now(timezone.utc)
         summary = {
             "mode": mode,
@@ -266,6 +288,10 @@ class SmartWorkerOrchestrator:
             "maintenance_actions": len(all_maintenance),
             "steering_selected": sum(1 for e in steering_evals if e.decision == "SELECTED"),
             "steering_skipped": sum(1 for e in steering_evals if e.decision != "SELECTED"),
+            "verifications_total": len(backup_verifications),
+            "verifications_confirmed_issue": sum(1 for v in backup_verifications if v.verdict == "CONFIRMED_ISSUE"),
+            "verifications_warnings": sum(1 for v in backup_verifications if v.severity == "WARNING"),
+            "policies_trended": len(policy_trends),
         }
         report = RunReport(
             run_id=run_id,
@@ -292,7 +318,18 @@ class SmartWorkerOrchestrator:
             schedule_conflicts=schedule_conflicts,
             schedule_merge_suggestions=schedule_merges,
             schedule_gaps=schedule_gaps,
+            backup_verifications=backup_verifications,
+            policy_trends=policy_trends,
         )
+        if self.cfg.syslog.enabled and self.cfg.monitoring.emit_syslog_on_poll:
+            try:
+                SyslogEmitter(self.cfg.syslog).emit_run_report(
+                    report,
+                    instance_id=self.cfg.networker.host or "smartworker",
+                )
+            except Exception:
+                pass
+
         self.store.finish_run(
             run_id,
             completed_at,

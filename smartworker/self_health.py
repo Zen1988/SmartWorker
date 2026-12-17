@@ -192,6 +192,8 @@ class SelfMetricsRegistry:
         self.schedule_gaps_critical_active: int = 0
         self.schedule_gaps_warning_active: int = 0
         self.schedule_merge_suggestions_active: int = 0
+        self.verifications_confirmed_issue_active: int = 0
+        self.verifications_warning_active: int = 0
         self.dd_gauges: dict[str, dict[str, float]] = {}
 
     def mark_run_started(self, stage: str = "running") -> None:
@@ -240,6 +242,13 @@ class SelfMetricsRegistry:
                 self.schedule_gaps_critical_active = sum(1 for g in s_gaps if g.get("severity") == "CRITICAL")
                 self.schedule_gaps_warning_active = sum(1 for g in s_gaps if g.get("severity") == "WARNING")
                 self.schedule_merge_suggestions_active = len(s_merges)
+                verifs = report.get("backup_verifications", []) or []
+                self.verifications_confirmed_issue_active = sum(
+                    1 for v in verifs if v.get("verdict") == "CONFIRMED_ISSUE"
+                )
+                self.verifications_warning_active = sum(
+                    1 for v in verifs if v.get("severity") == "WARNING"
+                )
 
                 # Only count actual executed work in cumulative "work done" counters for apply mode,
                 # while still tracking decision distribution for observability.
@@ -466,6 +475,8 @@ class SelfMetricsRegistry:
                     "schedule_gaps_critical_active": self.schedule_gaps_critical_active,
                     "schedule_gaps_warning_active": self.schedule_gaps_warning_active,
                     "schedule_merge_suggestions_active": self.schedule_merge_suggestions_active,
+                    "verifications_confirmed_issue_active": self.verifications_confirmed_issue_active,
+                    "verifications_warning_active": self.verifications_warning_active,
                     "data_domains": {k: dict(v) for k, v in self.dd_gauges.items()},
                 },
             }
@@ -582,6 +593,10 @@ class SelfMetricsRegistry:
             "# HELP smartworker_schedule_merge_suggestions_active Consolidated schedule merge blueprints suggested.",
             "# TYPE smartworker_schedule_merge_suggestions_active gauge",
             f"smartworker_schedule_merge_suggestions_active {g['schedule_merge_suggestions_active']}",
+            "# HELP smartworker_backup_verifications_active 4-quadrant backup file-size/timestamp verification alerts.",
+            "# TYPE smartworker_backup_verifications_active gauge",
+            f'smartworker_backup_verifications_active{{verdict="confirmed_issue"}} {g["verifications_confirmed_issue_active"]}',
+            f'smartworker_backup_verifications_active{{verdict="warning"}} {g["verifications_warning_active"]}',
         ])
 
         if g["data_domains"]:

@@ -149,3 +149,28 @@ only_send_on_genuine_failures = true
 suppress_false_positives = true
 include_critical_incidents = true
 include_critical_schedule_gaps = true
+
+[syslog]
+# Toggleable IETF RFC 5424 Syslog forwarding (UDP RFC 5426 / TCP RFC 6587 / TLS RFC 5425)
+enabled = false
+host = "syslog.corp.local"
+port = 514
+protocol = "udp"          # udp | tcp | tls
+tcp_framing = "octet"     # octet (RFC 6587) | newline
+facility = 16             # 16 = local0
+app_name = "smartworker"
+enterprise_id = 49152     # Structured-data PEN: [smartworker@49152 ...]
+verify_ssl = true
+min_severity = "info"     # emerg | alert | crit | err | warning | notice | info | debug
+
+[monitoring]
+# Authenticate/login to NetWorker at least once on startup and poll monitoring periodically
+enabled = true
+login_on_startup = true
+poll_interval_minutes = 60
+trend_window_days = 14
+verify_backup_files = true
+verification_lookback_hours = 24
+emit_syslog_on_poll = true
+send_daily_email_on_poll = false
+

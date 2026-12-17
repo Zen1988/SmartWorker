@@ -263,9 +263,14 @@
     const incidents = (r.incidents || []).length;
     const schedConflicts = (r.schedule_conflicts || []).length;
     const schedGaps = (r.schedule_gaps || []).length;
+    const verifs = r.backup_verifications || [];
+    const verifCrit = verifs.filter((v) => v.verdict === "CONFIRMED_ISSUE").length;
+    const verifWarn = verifs.filter((v) => v.severity === "WARNING").length;
 
     $("run-kpis").innerHTML = `
       ${incidents ? `<span class="kpi-inline"><span class="badge badge-danger">Incidents ${incidents}</span></span>` : ""}
+      ${verifCrit ? `<span class="kpi-inline"><span class="badge badge-danger">Confirmed Backup Issue ${verifCrit}</span></span>` : ""}
+      ${verifWarn ? `<span class="kpi-inline"><span class="badge badge-warn">File Verify Warn ${verifWarn}</span></span>` : ""}
       ${schedConflicts ? `<span class="kpi-inline"><span class="badge badge-warn">Sched Conflicts ${schedConflicts}</span></span>` : ""}
       ${schedGaps ? `<span class="kpi-inline"><span class="badge badge-danger">Retention/Cov Gaps ${schedGaps}</span></span>` : ""}
       <span class="kpi-inline">Purges <strong>${purges}</strong></span>
@@ -281,6 +286,7 @@
       (r.cloud_tier_decisions || []).length +
       (r.steering_evaluations || []).length
     );
+    $("count-trends").textContent = String(verifCrit + verifWarn);
     $("count-retry").textContent = String((r.retry_decisions || []).length);
     $("count-growth").textContent = String(anomalies);
     $("count-schedules").textContent = String(schedConflicts + schedGaps);
@@ -293,6 +299,9 @@
     renderRetryTab(r);
     renderGrowthTab(r);
     renderSchedulesTab(r);
+    renderVerificationSection(verifs);
+    renderPolicyTrendsSection(r.policy_trends || []);
+    refreshTenantTrendsTable();
     $("raw-json").textContent = JSON.stringify(r, null, 2);
   }
 
@@ -1138,12 +1147,19 @@
     });
     $("btn-cli-run").addEventListener("click", runWrappedCli);
 
-    // ---- Admin: RBAC Users, Vault, CyberArk & Genuine-Failure Email Alerts ----
+    // ---- Admin: RBAC Users, Vault, CyberArk, Email Alerts, RFC 5424 Syslog & Polling ----
     $("btn-create-user").addEventListener("click", createRbacUser);
     $("btn-refresh-admin").addEventListener("click", refreshAdminTab);
     $("btn-alert-save").addEventListener("click", saveAlertConfig);
     $("btn-alert-preview").addEventListener("click", () => triggerAlert(true));
     $("btn-cyberark-test-launch").addEventListener("click", generateCyberArkLaunchLink);
+    $("btn-refresh-trends").addEventListener("click", refreshTrendsTab);
+    $("trends-window-select").addEventListener("change", refreshTrendsTab);
+    $("btn-syslog-save").addEventListener("click", saveSyslogConfig);
+    $("btn-syslog-preview").addEventListener("click", () => testSyslog(true));
+    $("btn-syslog-test").addEventListener("click", () => testSyslog(false));
+    $("btn-mon-save").addEventListener("click", saveMonitoringConfig);
+    $("btn-mon-poll-now").addEventListener("click", pollMonitoringNow);
 
     // ---- Auth / CyberArk PSM Login Modal ----
     $("btn-auth-open").addEventListener("click", () => {
@@ -1342,6 +1358,24 @@
       $("alert-smtp-port").value = a.smtp_port || 587;
       $("alert-to").value = (a.to_addrs || []).join(", ");
       $("alert-suppress-fp").value = String(a.suppress_false_positives !== false);
+    } catch (_) {}
+
+    // Load RFC 5424 Syslog Config
+    try {
+      const sc = await apiFetch(instUrl("/syslog/config"));
+      const s = sc.syslog || {};
+      $("syslog-enabled").value = String(Boolean(s.enabled));
+      $("syslog-host").value = s.host || "127.0.0.1";
+      $("syslog-port").value = s.port || 514;
+      $("syslog-proto").value = s.protocol || "udp";
+      $("syslog-framing").value = s.tcp_framing || "octet";
+      $("syslog-severity").value = s.min_severity || "info";
+    } catch (_) {}
+
+    // Load Startup Login & Monitoring Poller Config/Status
+    try {
+      const mc = await apiFetch(instUrl("/monitoring/config"));
+      renderMonitoringStatus(mc);
     } catch (_) {}
 
     // Load RBAC Users, Vault & Audit Log (requires admin permission)
@@ -1544,6 +1578,388 @@
       showToast(`CyberArk PSM launched session for ${res.user.username} (${res.user.role})`);
     } catch (err) {
       showToast(`CyberArk launch failed: ${err.message}`);
+    }
+  }
+
+  function fmtBytes(n) {
+    const b = Number(n || 0);
+    if (b <= 0) return "0 B";
+    const gib = b / (1024 ** 3);
+    if (gib >= 0.1) return `${gib.toFixed(2)} GiB`;
+    const mib = b / (1024 ** 2);
+    if (mib >= 0.1) return `${mib.toFixed(2)} MiB`;
+    const kib = b / 1024;
+    if (kib >= 0.1) return `${kib.toFixed(1)} KiB`;
+    return `${b} B`;
+  }
+
+  function renderVerificationSection(verifs) {
+    const items = verifs || [];
+    const okCnt = items.filter((v) => v.verdict === "CONFIRMED_SUCCESS").length;
+    const warnNoFile = items.filter((v) => v.verdict === "WARN_SUCCESS_NO_FILE").length;
+    const warnFailHas = items.filter((v) => v.verdict === "WARN_FAIL_BUT_FILE_EXISTS").length;
+    const critIssue = items.filter((v) => v.verdict === "CONFIRMED_ISSUE").length;
+
+    $("verification-kpis").innerHTML = `
+      <div class="health-kpi-card">
+        <span>Confirmed Issue (Fail + No File)</span>
+        <strong style="color:${critIssue ? "var(--danger)" : "var(--ok)"};">${critIssue}</strong>
+        <small>Real backup outage — 0 usable bytes</small>
+      </div>
+      <div class="health-kpi-card">
+        <span>Warn: Success But No File / 0B</span>
+        <strong style="color:${warnNoFile ? "var(--warn)" : "var(--ink)"};">${warnNoFile}</strong>
+        <small>Warn only — inspect before declaring outage</small>
+      </div>
+      <div class="health-kpi-card">
+        <span>Warn: Failed But File Exists</span>
+        <strong style="color:${warnFailHas ? "var(--warn)" : "var(--ink)"};">${warnFailHas}</strong>
+        <small>Warn only — do not assume safe</small>
+      </div>
+      <div class="health-kpi-card">
+        <span>Confirmed Success (Non-Zero + TS)</span>
+        <strong style="color:var(--ok);">${okCnt}</strong>
+        <small>Verified size &gt; 0 &amp; file timestamp</small>
+      </div>
+    `;
+
+    if (!items.length) {
+      $("verification-table").innerHTML = `<div class="empty-state">No recent backup outcomes verified yet. Click Dry-Run or Login &amp; Poll Now.</div>`;
+      return;
+    }
+
+    $("verification-table").innerHTML = `
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>4-Quadrant Verdict</th>
+              <th>Client / Saveset</th>
+              <th>NW Status</th>
+              <th>Files (Non-Zero)</th>
+              <th>Actual Size &amp; Timestamp</th>
+              <th>Verification Detail &amp; Sample Files</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${items.map((v) => {
+              const bCls = v.verdict === "CONFIRMED_ISSUE"
+                ? "badge-danger"
+                : v.severity === "WARNING"
+                  ? "badge-warn"
+                  : "badge-ok";
+              const tsStr = v.latest_file_timestamp
+                ? new Date(v.latest_file_timestamp).toLocaleString()
+                : "No file timestamp";
+              const samples = (v.sample_files || []).length
+                ? `<div class="mono" style="font-size:11px;color:var(--ink-subtle);margin-top:4px;">${v.sample_files.map((s) => esc(s)).join("<br>")}</div>`
+                : "";
+              return `
+                <tr>
+                  <td><span class="badge ${bCls}">${esc(v.verdict)}</span></td>
+                  <td class="mono"><strong>${esc(v.client)}</strong><br><span style="font-size:11px;color:var(--ink-subtle);">${esc(v.policy_name)} / ${esc(v.saveset_name)}</span></td>
+                  <td class="mono">${esc(v.nw_reported_status).toUpperCase()}</td>
+                  <td class="mono">${esc(v.nonzero_file_count)} / ${esc(v.file_count)}</td>
+                  <td class="mono"><strong>${fmtBytes(v.total_file_bytes)}</strong><br><span style="font-size:11px;color:var(--ink-subtle);">${esc(tsStr)}</span></td>
+                  <td class="reason-text">${esc(v.summary)}${samples}</td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderPolicyTrendsSection(trends) {
+    const list = trends || [];
+    if (!list.length) {
+      $("trends-svg-chart").innerHTML = `<div class="empty-state">No policy backup trend data available yet.</div>`;
+      $("trends-policies-table").innerHTML = "";
+      return;
+    }
+
+    const palette = ["#2563eb", "#0ea5e9", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#14b8a6", "#f97316"];
+    const days = (list[0].daily_points || []).map((p) => p.date);
+    const numDays = days.length || 1;
+    const dayTotals = days.map((_, idx) =>
+      list.reduce((sum, pol) => sum + Number((pol.daily_points[idx] || {}).logical_gib || 0), 0)
+    );
+    const maxDayVal = Math.max(10, ...dayTotals);
+
+    const svgW = 860;
+    const svgH = 250;
+    const padL = 56;
+    const padR = 16;
+    const padT = 18;
+    const padB = 34;
+    const plotW = svgW - padL - padR;
+    const plotH = svgH - padT - padB;
+    const colW = plotW / numDays;
+    const barW = Math.max(10, Math.min(34, colW * 0.66));
+
+    // Grid lines
+    let gridSvg = "";
+    for (let i = 0; i <= 4; i++) {
+      const val = (maxDayVal * i) / 4;
+      const y = padT + plotH - (plotH * i) / 4;
+      gridSvg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${svgW - padR}" y2="${y.toFixed(1)}" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1" />`;
+      gridSvg += `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10.5" fill="#64748b" font-family="monospace">${val.toFixed(0)}G</text>`;
+    }
+
+    // Stacked bars
+    let barsSvg = "";
+    days.forEach((dStr, dIdx) => {
+      const x = padL + dIdx * colW + (colW - barW) / 2;
+      let yCursor = padT + plotH;
+      list.forEach((pol, pIdx) => {
+        const pt = (pol.daily_points || [])[dIdx] || { logical_gib: 0, backup_count: 0 };
+        const val = Number(pt.logical_gib || 0);
+        if (val <= 0) return;
+        const h = (val / maxDayVal) * plotH;
+        yCursor -= h;
+        const color = palette[pIdx % palette.length];
+        barsSvg += `
+          <rect x="${x.toFixed(1)}" y="${yCursor.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, h).toFixed(1)}" fill="${color}" rx="2">
+            <title>${esc(pol.policy_name)} (${esc(dStr)}): ${val.toFixed(1)} GiB logical (${pt.backup_count} backups)</title>
+          </rect>
+        `;
+      });
+      const label = dStr.slice(5); // MM-DD
+      const showLabel = numDays <= 16 || dIdx % 2 === 0 || dIdx === numDays - 1;
+      if (showLabel) {
+        barsSvg += `<text x="${(x + barW / 2).toFixed(1)}" y="${svgH - 12}" text-anchor="middle" font-size="10" fill="#475569" font-family="monospace">${esc(label)}</text>`;
+      }
+    });
+
+    const legendHtml = list.map((pol, pIdx) => `
+      <span style="display:inline-flex;align-items:center;gap:6px;margin-right:14px;font-size:12px;">
+        <span style="display:inline-block;width:11px;height:11px;border-radius:3px;background:${palette[pIdx % palette.length]};"></span>
+        <strong class="mono">${esc(pol.policy_name)}</strong>
+        <span class="mono" style="color:var(--ink-subtle);">(${Number(pol.total_window_logical_gib || 0).toFixed(0)} GiB)</span>
+      </span>
+    `).join("");
+
+    $("trends-svg-chart").innerHTML = `
+      <div style="margin-bottom:8px;display:flex;flex-wrap:wrap;gap:6px;">${legendHtml}</div>
+      <svg viewBox="0 0 ${svgW} ${svgH}" width="100%" height="${svgH}" role="img" aria-label="14-day policy backup size trend chart">
+        ${gridSvg}
+        ${barsSvg}
+      </svg>
+    `;
+
+    $("trends-policies-table").innerHTML = `
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Protection Policy</th>
+              <th>Schedules / Clients</th>
+              <th>Latest Day</th>
+              <th>Avg / Day</th>
+              <th>Peak Day</th>
+              <th>Window Total (Logical)</th>
+              <th>Est. Post-Comp</th>
+              <th>2nd Wk vs 1st Wk</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${list.map((t) => {
+              const dirCls = t.trend_direction === "up" ? "badge-warn" : t.trend_direction === "down" ? "badge-ok" : "badge-neutral";
+              const arrow = t.trend_direction === "up" ? "&#9650;" : t.trend_direction === "down" ? "&#9660;" : "&#8212;";
+              return `
+                <tr>
+                  <td class="mono"><strong>${esc(t.policy_name)}</strong><br><span style="font-size:11px;color:var(--ink-subtle);">${esc((t.workflows || []).join(", "))}</span></td>
+                  <td class="mono">${esc(t.schedule_count)} sched &middot; ${esc(t.clients_count)} client(s)</td>
+                  <td class="mono">${fmtGiB(t.latest_day_logical_gib)}</td>
+                  <td class="mono">${fmtGiB(t.avg_daily_logical_gib)}</td>
+                  <td class="mono">${fmtGiB(t.peak_daily_logical_gib)}</td>
+                  <td class="mono"><strong>${fmtGiB(t.total_window_logical_gib)}</strong></td>
+                  <td class="mono">${fmtGiB(t.total_window_post_comp_gib)}</td>
+                  <td><span class="badge ${dirCls}">${arrow} ${Number(t.delta_pct_vs_avg || 0) >= 0 ? "+" : ""}${Number(t.delta_pct_vs_avg || 0).toFixed(1)}%</span></td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  async function refreshTenantTrendsTable() {
+    try {
+      const days = parseInt($("trends-window-select").value, 10) || 14;
+      const data = await apiFetch(`/api/v1/trends/tenants?days=${days}`);
+      const tenants = data.tenants || [];
+      if (!tenants.length) {
+        $("trends-tenants-table").innerHTML = `<div class="empty-state">No managed tenants found.</div>`;
+        return;
+      }
+      $("trends-tenants-table").innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tenant / Instance</th>
+                <th>Policies / Schedules</th>
+                <th>Latest Day Size</th>
+                <th>${esc(days)}d Logical Total</th>
+                <th>${esc(days)}d Post-Comp</th>
+                <th>Verified Backup Health</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${tenants.map((tn) => {
+                const vc = tn.verification_counts || {};
+                const warnCnt = (vc.warn_success_no_file || 0) + (vc.warn_fail_but_file_exists || 0);
+                return `
+                  <tr>
+                    <td class="mono"><strong>${esc(tn.instance_id)}</strong><br><span style="font-size:11px;color:var(--ink-subtle);">${esc(tn.display_name)}</span></td>
+                    <td class="mono">${esc(tn.policies_count)} policies &middot; ${esc(tn.total_schedules)} sched</td>
+                    <td class="mono">${fmtGiB(tn.latest_day_logical_gib)}</td>
+                    <td class="mono"><strong>${fmtGiB(tn.total_window_logical_gib)}</strong></td>
+                    <td class="mono">${fmtGiB(tn.total_window_post_comp_gib)}</td>
+                    <td>
+                      <span class="badge ${vc.confirmed_issue ? "badge-danger" : "badge-ok"}">Issue: ${esc(vc.confirmed_issue || 0)}</span>
+                      <span class="badge ${warnCnt ? "badge-warn" : "badge-neutral"}">Warn: ${esc(warnCnt)}</span>
+                      <span class="badge badge-ok">OK: ${esc(vc.confirmed_success || 0)}</span>
+                    </td>
+                  </tr>
+                `;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    } catch (_) {}
+  }
+
+  async function refreshTrendsTab() {
+    try {
+      const days = parseInt($("trends-window-select").value, 10) || 14;
+      const [polData] = await Promise.all([
+        apiFetch(instUrl(`/trends/policies?days=${days}&mock=${isMockSelected()}`)),
+        refreshTenantTrendsTable(),
+      ]);
+      renderVerificationSection(polData.backup_verifications || []);
+      renderPolicyTrendsSection(polData.policy_trends || []);
+      const vc = polData.verification_counts || {};
+      $("count-trends").textContent = String((vc.confirmed_issue || 0) + (vc.warn_success_no_file || 0) + (vc.warn_fail_but_file_exists || 0));
+      showToast(`Loaded ${days}-day trends & backup file verifications`);
+    } catch (err) {
+      showToast(`Failed to refresh trends: ${err.message}`);
+    }
+  }
+
+  async function saveSyslogConfig() {
+    try {
+      const res = await apiFetch(instUrl("/syslog/config"), {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: $("syslog-enabled").value === "true",
+          host: $("syslog-host").value.trim() || "127.0.0.1",
+          port: parseInt($("syslog-port").value, 10) || 514,
+          protocol: $("syslog-proto").value,
+          tcp_framing: $("syslog-framing").value,
+          min_severity: $("syslog-severity").value,
+        }),
+      });
+      const s = res.syslog || {};
+      showToast(`RFC 5424 Syslog ${s.enabled ? "ENABLED" : "DISABLED"} (${s.protocol}://${s.host}:${s.port})`);
+    } catch (err) {
+      showToast(`Save syslog failed: ${err.message}`);
+    }
+  }
+
+  async function testSyslog(dryRun) {
+    try {
+      const res = await apiFetch(instUrl("/syslog/test"), {
+        method: "POST",
+        body: JSON.stringify({ dry_run: dryRun, severity: "info" }),
+      });
+      $("syslog-preview-box").innerHTML = `
+        <div class="anomaly-item">
+          <div class="anomaly-head">
+            <div>
+              <span class="badge ${res.ok ? "badge-ok" : "badge-danger"}">${dryRun ? "RFC 5424 PREVIEW" : res.ok ? "SENT RFC 5424" : "SEND FAILED"}</span>
+              <span class="mono" style="margin-left:8px;font-size:12px;">${esc(res.reason)}</span>
+            </div>
+          </div>
+          <pre class="snippet-code" style="margin-top:6px;">${esc(res.rfc5424_message)}</pre>
+        </div>
+      `;
+      showToast(res.reason);
+    } catch (err) {
+      showToast(`Syslog test failed: ${err.message}`);
+    }
+  }
+
+  function renderMonitoringStatus(mc) {
+    if (!mc) return;
+    const c = mc.config || {};
+    const st = mc.state || {};
+    $("mon-enabled").value = String(c.enabled !== false);
+    $("mon-login-startup").value = String(c.login_on_startup !== false);
+    $("mon-interval").value = c.poll_interval_minutes ?? 60;
+    $("mon-trend-days").value = c.trend_window_days ?? 14;
+    $("mon-verify-files").value = String(c.verify_backup_files !== false);
+    $("mon-emit-syslog").value = String(c.emit_syslog_on_poll !== false);
+
+    const loginBadge = st.last_login_ok === true
+      ? `<span class="badge badge-ok">LOGIN VERIFIED</span>`
+      : st.last_login_ok === false
+        ? `<span class="badge badge-danger">LOGIN FAILED</span>`
+        : `<span class="badge badge-neutral">NOT YET POLLED</span>`;
+    $("mon-status-box").innerHTML = `
+      <div class="anomaly-item" style="margin-bottom:8px;">
+        <div>
+          ${loginBadge}
+          <span class="mono" style="margin-left:8px;font-size:12px;">
+            Polls: <strong>${esc(st.poll_count || 0)}</strong> &middot;
+            Last Login: ${esc(st.last_login_verified_at ? new Date(st.last_login_verified_at).toLocaleString() : "never")} &middot;
+            Status: ${esc(st.last_poll_status || "never")}
+          </span>
+        </div>
+        ${st.last_login_message ? `<div class="reason-text" style="margin-top:4px;">${esc(st.last_login_message)}</div>` : ""}
+      </div>
+    `;
+  }
+
+  async function saveMonitoringConfig() {
+    try {
+      const res = await apiFetch(instUrl("/monitoring/config"), {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: $("mon-enabled").value === "true",
+          login_on_startup: $("mon-login-startup").value === "true",
+          poll_interval_minutes: parseInt($("mon-interval").value, 10) || 0,
+          trend_window_days: parseInt($("mon-trend-days").value, 10) || 14,
+          verify_backup_files: $("mon-verify-files").value === "true",
+          emit_syslog_on_poll: $("mon-emit-syslog").value === "true",
+        }),
+      });
+      renderMonitoringStatus(res);
+      showToast("Saved startup login & periodic monitoring poller settings");
+    } catch (err) {
+      showToast(`Save polling config failed: ${err.message}`);
+    }
+  }
+
+  async function pollMonitoringNow() {
+    try {
+      const res = await apiFetch(instUrl("/monitoring/poll-now"), {
+        method: "POST",
+        body: JSON.stringify({ mock: isMockSelected() }),
+      });
+      if (res.monitoring_status) renderMonitoringStatus(res.monitoring_status);
+      showToast(
+        res.login_ok
+          ? `Login verified & polled (${res.verifications_total} verified, ${res.verifications_confirmed_issue} issue, ${res.policies_trended} policies)`
+          : `Login failed: ${res.login_message}`
+      );
+      await Promise.all([refreshTrendsTab(), refreshDbState(), refreshInstanceList()]);
+    } catch (err) {
+      showToast(`Poll failed: ${err.message}`);
     }
   }
 

@@ -78,6 +78,13 @@ class InstanceContext:
             max_hours_without_success=max_hours_without_success,
         )
         self._lock = threading.RLock()
+        self.last_login_verified_at: datetime | None = None
+        self.last_login_ok: bool | None = None
+        self.last_login_message: str = ""
+        self.last_poll_at: datetime | None = None
+        self.last_poll_monotonic: float = 0.0
+        self.poll_count: int = 0
+        self.last_poll_status: str = "never"
 
     def _bootstrap_resync_unlocked(self, use_mock: bool | None = None) -> tuple[bool, str]:
         """Read-only bootstrap pull from this instance's NetWorker & Data Domains after DB reinit."""
@@ -574,6 +581,236 @@ class InstanceContext:
             finally:
                 store.close()
 
+    def get_policy_trends(
+        self,
+        days: int | None = None,
+        mock: bool | None = None,
+    ) -> dict[str, Any]:
+        """Compute 14-day (2-week) policy backup size trends and 4-quadrant backup verifications."""
+        from smartworker.engines.verification_engine import compute_policy_trends, verify_backup_outcomes
+
+        use_mock = self.default_mock if mock is None else mock
+        cfg = copy.deepcopy(self.base_config)
+        trend_days = max(1, min(90, int(days if days is not None else cfg.monitoring.trend_window_days)))
+        now_dt = datetime.now(timezone.utc)
+
+        with self._lock:
+            nw, dd_adapters = build_adapters(
+                cfg, mock=use_mock, mock_env=self.mock_env if use_mock else None
+            )
+            schedules = nw.list_workflow_schedules()
+            all_savesets = nw.list_recent_savesets_all_levels(since=now_dt - timedelta(days=trend_days))
+            if not all_savesets:
+                all_savesets = nw.list_recent_full_savesets(since=now_dt - timedelta(days=trend_days))
+            trends = compute_policy_trends(
+                savesets=all_savesets,
+                schedules=schedules,
+                days=trend_days,
+                now=now_dt,
+                default_comp_ratio=cfg.steering.cold_start_local_comp_ratio,
+            )
+
+            outcomes = nw.list_recent_backup_outcomes(
+                since=now_dt - timedelta(hours=cfg.monitoring.verification_lookback_hours)
+            )
+            verifications = verify_backup_outcomes(nw, outcomes, now=now_dt) if outcomes else []
+            dd_statuses = [dd.get_status() for dd in dd_adapters]
+
+            total_window_logical = round(sum(t.total_window_logical_gib for t in trends), 2)
+            total_window_post = round(sum(t.total_window_post_comp_gib for t in trends), 2)
+            total_latest_day = round(sum(t.latest_day_logical_gib for t in trends), 2)
+
+            return {
+                "instance_id": self.instance_id,
+                "display_name": self.display_name,
+                "generated_at": now_dt.isoformat(),
+                "days_window": trend_days,
+                "policies_count": len(trends),
+                "total_schedules": sum(1 for s in schedules if s.enabled),
+                "total_window_logical_gib": total_window_logical,
+                "total_window_post_comp_gib": total_window_post,
+                "latest_day_logical_gib": total_latest_day,
+                "dd_summary": [
+                    {
+                        "name": d.name,
+                        "used_pct": round(d.used_pct, 1),
+                        "used_gib": round(d.used_gib, 1),
+                        "total_gib": round(d.total_gib, 1),
+                        "status": d.status,
+                    }
+                    for d in dd_statuses
+                ],
+                "policy_trends": [asdict(t) for t in trends],
+                "backup_verifications": [
+                    {
+                        **asdict(v),
+                        "latest_file_timestamp": v.latest_file_timestamp.isoformat() if v.latest_file_timestamp else None,
+                        "backup_timestamp": v.backup_timestamp.isoformat(),
+                    }
+                    for v in verifications
+                ],
+                "verification_counts": {
+                    "total": len(verifications),
+                    "confirmed_success": sum(1 for v in verifications if v.verdict == "CONFIRMED_SUCCESS"),
+                    "warn_success_no_file": sum(1 for v in verifications if v.verdict == "WARN_SUCCESS_NO_FILE"),
+                    "warn_fail_but_file_exists": sum(1 for v in verifications if v.verdict == "WARN_FAIL_BUT_FILE_EXISTS"),
+                    "confirmed_issue": sum(1 for v in verifications if v.verdict == "CONFIRMED_ISSUE"),
+                },
+            }
+
+    def update_syslog_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        """Update RFC 5424 syslog forwarding settings (including toggling enabled on/off)."""
+        with self._lock:
+            s = self.base_config.syslog
+            for key in (
+                "enabled",
+                "host",
+                "port",
+                "protocol",
+                "tcp_framing",
+                "facility",
+                "app_name",
+                "enterprise_id",
+                "verify_ssl",
+                "min_severity",
+            ):
+                if key in updates and updates[key] is not None:
+                    setattr(s, key, updates[key])
+            return asdict(s)
+
+    def test_syslog(
+        self,
+        dry_run: bool = False,
+        message: str | None = None,
+        severity: str = "info",
+    ) -> dict[str, Any]:
+        """Format and optionally emit a test RFC 5424 syslog message."""
+        from smartworker.syslog_emitter import SyslogEmitter
+
+        with self._lock:
+            emitter = SyslogEmitter(self.base_config.syslog)
+            msg = message or f"SmartWorker RFC 5424 syslog connectivity test from instance '{self.instance_id}'"
+            res = emitter.emit(
+                message=msg,
+                severity=severity,
+                msgid="SYSLOG_TEST",
+                structured_data={
+                    "instance": self.instance_id,
+                    "protocol": self.base_config.syslog.protocol,
+                    "enabled": str(self.base_config.syslog.enabled).lower(),
+                },
+                dry_run=dry_run,
+                force=True,
+            )
+            res["instance_id"] = self.instance_id
+            res["syslog_config"] = asdict(self.base_config.syslog)
+            return res
+
+    def update_monitoring_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        """Update startup login and periodic monitoring poller settings."""
+        with self._lock:
+            m = self.base_config.monitoring
+            for key in (
+                "enabled",
+                "login_on_startup",
+                "poll_interval_minutes",
+                "trend_window_days",
+                "verify_backup_files",
+                "verification_lookback_hours",
+                "emit_syslog_on_poll",
+                "send_daily_email_on_poll",
+            ):
+                if key in updates and updates[key] is not None:
+                    setattr(m, key, updates[key])
+            return self.get_monitoring_status()
+
+    def get_monitoring_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "instance_id": self.instance_id,
+                "config": asdict(self.base_config.monitoring),
+                "state": {
+                    "last_login_verified_at": self.last_login_verified_at.isoformat() if self.last_login_verified_at else None,
+                    "last_login_ok": self.last_login_ok,
+                    "last_login_message": self.last_login_message,
+                    "last_poll_at": self.last_poll_at.isoformat() if self.last_poll_at else None,
+                    "poll_count": self.poll_count,
+                    "last_poll_status": self.last_poll_status,
+                },
+            }
+
+    def poll_monitoring_once(
+        self,
+        mock: bool | None = None,
+        smtp_password_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Authenticate (login) to NetWorker at least once and poll monitoring telemetry & file verification."""
+        use_mock = self.default_mock if mock is None else mock
+        cfg = copy.deepcopy(self.base_config)
+        now_dt = datetime.now(timezone.utc)
+
+        with self._lock:
+            nw, _dds = build_adapters(
+                cfg, mock=use_mock, mock_env=self.mock_env if use_mock else None
+            )
+            try:
+                login_ok, login_msg = nw.verify_login()
+            except Exception as exc:
+                login_ok, login_msg = False, f"Login verification failed: {exc}"
+
+            self.last_login_verified_at = now_dt
+            self.last_login_ok = login_ok
+            self.last_login_message = login_msg
+
+            if not login_ok:
+                self.last_poll_at = now_dt
+                self.last_poll_monotonic = time.monotonic()
+                self.poll_count += 1
+                self.last_poll_status = "login_failed"
+                return {
+                    "instance_id": self.instance_id,
+                    "login_ok": False,
+                    "login_message": login_msg,
+                    "polled_at": now_dt.isoformat(),
+                    "poll_count": self.poll_count,
+                    "run_id": None,
+                }
+
+            report_dict = self.execute_run(apply=False, force=True, mock=use_mock)
+            email_result: dict[str, Any] | None = None
+            if cfg.monitoring.send_daily_email_on_poll and cfg.alerts.enabled:
+                try:
+                    email_result = self.evaluate_and_send_alert(
+                        dry_run=False,
+                        force=False,
+                        mock=use_mock,
+                        smtp_password_override=smtp_password_override,
+                    )
+                except Exception as exc:
+                    email_result = {"error": str(exc)}
+
+            self.last_poll_at = now_dt
+            self.last_poll_monotonic = time.monotonic()
+            self.poll_count += 1
+            self.last_poll_status = "ok"
+
+            verifs = report_dict.get("backup_verifications", []) or []
+            return {
+                "instance_id": self.instance_id,
+                "login_ok": True,
+                "login_message": login_msg,
+                "polled_at": now_dt.isoformat(),
+                "poll_count": self.poll_count,
+                "run_id": report_dict.get("run_id"),
+                "policies_trended": len(report_dict.get("policy_trends", []) or []),
+                "verifications_total": len(verifs),
+                "verifications_confirmed_issue": sum(1 for v in verifs if v.get("verdict") == "CONFIRMED_ISSUE"),
+                "verifications_warnings": sum(1 for v in verifs if v.get("severity") == "WARNING"),
+                "syslog_enabled": cfg.syslog.enabled,
+                "email_evaluated": email_result is not None,
+                "monitoring_status": self.get_monitoring_status(),
+            }
+
     def get_state_snapshot(self, limit: int = 20) -> dict[str, Any]:
         with self._lock:
             try:
@@ -645,6 +882,8 @@ class InstanceContext:
             "incidents": asdict(cfg.incidents),
             "schedule_audit": asdict(cfg.schedule_audit),
             "alerts": asdict(cfg.alerts),
+            "syslog": asdict(cfg.syslog),
+            "monitoring": asdict(cfg.monitoring),
             "retry_rules_count": len(cfg.retry_rules),
         }
 
@@ -671,6 +910,12 @@ class InstanceContext:
             "networker_restart_suggested": g["networker_restart_suggested"],
             "schedule_conflicts": g["schedule_conflicts_active"],
             "schedule_gaps_critical": g["schedule_gaps_critical_active"],
+            "verifications_confirmed_issue": g["verifications_confirmed_issue_active"],
+            "verifications_warning": g["verifications_warning_active"],
+            "syslog_enabled": self.base_config.syslog.enabled,
+            "last_login_ok": self.last_login_ok,
+            "last_login_verified_at": self.last_login_verified_at.isoformat() if self.last_login_verified_at else None,
+            "poll_count": self.poll_count,
         }
 
 
@@ -856,17 +1101,82 @@ class InstanceManager:
         self._stop_event.clear()
 
         def _loop() -> None:
+            # Startup login + initial monitoring poll (ensures SmartWorker logs in at least once)
+            for ctx in self.list_instances():
+                mcfg = ctx.base_config.monitoring
+                if mcfg.enabled and mcfg.login_on_startup and ctx.poll_count == 0:
+                    try:
+                        ctx.poll_monitoring_once()
+                    except Exception as exc:
+                        log.error("[%s] Startup login & monitoring poll error: %s", ctx.instance_id, exc)
+
             while not self._stop_event.wait(self.self_check_interval_sec):
+                now_mono = time.monotonic()
                 for ctx in self.list_instances():
                     try:
                         ctx.perform_self_check()
                     except Exception as exc:
                         log.error("[%s] Background self-healthcheck error: %s", ctx.instance_id, exc)
+                    mcfg = ctx.base_config.monitoring
+                    if mcfg.enabled and mcfg.poll_interval_minutes > 0:
+                        interval_sec = max(60.0, float(mcfg.poll_interval_minutes) * 60.0)
+                        if ctx.last_poll_monotonic == 0.0 or (now_mono - ctx.last_poll_monotonic) >= interval_sec:
+                            try:
+                                ctx.poll_monitoring_once()
+                            except Exception as exc:
+                                log.error("[%s] Periodic monitoring poll error: %s", ctx.instance_id, exc)
 
         self._monitor_thread = threading.Thread(
             target=_loop, name="smartworker-fleet-self-health", daemon=True
         )
         self._monitor_thread.start()
+
+    def get_fleet_tenant_trends(self, days: int = 14) -> dict[str, Any]:
+        """Aggregate 14-day backup schedule size trends across all managed NetWorker tenants/instances."""
+        now_dt = datetime.now(timezone.utc)
+        days = max(1, min(90, int(days)))
+        tenants: list[dict[str, Any]] = []
+        fleet_total_logical = 0.0
+        fleet_total_post_comp = 0.0
+        fleet_latest_day = 0.0
+        fleet_confirmed_issues = 0
+        fleet_verify_warnings = 0
+
+        for ctx in self.list_instances():
+            t = ctx.get_policy_trends(days=days)
+            fleet_total_logical += t["total_window_logical_gib"]
+            fleet_total_post_comp += t["total_window_post_comp_gib"]
+            fleet_latest_day += t["latest_day_logical_gib"]
+            vc = t["verification_counts"]
+            fleet_confirmed_issues += vc["confirmed_issue"]
+            fleet_verify_warnings += vc["warn_success_no_file"] + vc["warn_fail_but_file_exists"]
+            tenants.append(
+                {
+                    "instance_id": ctx.instance_id,
+                    "display_name": ctx.display_name,
+                    "networker_host": ctx.base_config.networker.host,
+                    "policies_count": t["policies_count"],
+                    "total_schedules": t["total_schedules"],
+                    "latest_day_logical_gib": t["latest_day_logical_gib"],
+                    "total_window_logical_gib": t["total_window_logical_gib"],
+                    "total_window_post_comp_gib": t["total_window_post_comp_gib"],
+                    "verification_counts": vc,
+                    "policy_trends": t["policy_trends"],
+                    "dd_summary": t["dd_summary"],
+                }
+            )
+
+        return {
+            "generated_at": now_dt.isoformat(),
+            "days_window": days,
+            "tenant_count": len(tenants),
+            "fleet_latest_day_logical_gib": round(fleet_latest_day, 2),
+            "fleet_total_window_logical_gib": round(fleet_total_logical, 2),
+            "fleet_total_window_post_comp_gib": round(fleet_total_post_comp, 2),
+            "fleet_confirmed_issues": fleet_confirmed_issues,
+            "fleet_verification_warnings": fleet_verify_warnings,
+            "tenants": tenants,
+        }
 
     def stop_background_monitor(self) -> None:
         self._stop_event.set()

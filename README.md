@@ -58,6 +58,17 @@ Zero external Python runtime dependencies (pure Python 3.11+ stdlib + SQLite) so
     * Run allowlisted NetWorker (`mminfo`, `jobquery`, `nsrinfo`, read-only `nsradmin-print`, `nsrworkflow`, `jobkill`, `nsrim`, `nsrstage`, `nsrmm-delete`, `nsradmin-update`) and Data Domain (`df`, `filesys status`, `mtree list`, `filesys clean start`) commands directly from SmartWorker (`POST /api/v1/cli/execute` or Web UI **Direct CLI Console** tab) with strict shell-injection blocking, role gating, and audit logging.
 13. **Daily Genuine Backup Failure Email Alerts**
     * Sends low-noise HTML + plain-text daily email digests (`smtplib`) to NetWorker admins and schedule watchers (`[alerts]` / `/api/v1/alerts/config` & `/api/v1/alerts/send`), automatically filtering out `FALSE_POSITIVE_SCHEDULE_CONFLICT` noise and deduplicating to once per day (`daily_once = true`).
+14. **2-Week (14-Day) Policy & Tenant Backup Size Trending Dashboard**
+    * Pure-SVG (zero external CDN) 14-day stacked trending dashboard grouped by Protection Policy (`GET /api/v1/trends/policies?days=14`) plus multi-tenant backup schedule size comparison (`GET /api/v1/trends/tenants?days=14`) showing latest day, 14-day average, peak day, estimated post-comp volume, and week-over-week delta.
+15. **4-Quadrant Backup File-Size & Timestamp Truth Verification (Never Trust NetWorker Status Alone)**
+    * Drills into each backup saveset's file index (`nsrinfo -V` / REST `/backups/{ssid}/files`) to confirm actual non-zero file size and file timestamps:
+      * `NW=success` + non-zero file(s) with timestamp → `CONFIRMED_SUCCESS` (`OK`)
+      * `NW=success` + missing file or `0 B` → `WARN_SUCCESS_NO_FILE` (`WARNING` — warns without assuming mandatory outage)
+      * `NW=failed` + non-zero file(s) exist → `WARN_FAIL_BUT_FILE_EXISTS` (`WARNING` — warns, does not assume safe)
+      * `NW=failed` + missing file or `0 B` → `CONFIRMED_ISSUE` (`CRITICAL` — confirmed backup failure included in email alerts, syslog & Prometheus)
+16. **Toggleable RFC 5424 Syslog Forwarding & Startup-Login Periodic Monitoring Poller**
+    * Latest IETF **RFC 5424** structured-data syslog emitter (`[smartworker@49152 ...]`) supporting UDP (RFC 5426), TCP octet-counting/newline (RFC 6587), and TLS (RFC 5425), toggleable on/off via `[syslog]`, `PUT /api/v1/syslog/config`, and the Admin UI.
+    * Configurable startup login & periodic monitoring poller (`[monitoring]` / `login_on_startup = true` / `POST /api/v1/monitoring/poll-now`) so SmartWorker logs into NetWorker at least once automatically to poll health, policy trends, and file-size verifications.
 
 ---
 

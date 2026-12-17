@@ -233,5 +233,36 @@ def render_text_report(report: RunReport) -> str:
                 lines.append(f"      Summary: {g.summary}")
                 lines.append(f"      Fix: {g.recommendation}")
 
+    # 9. Backup File-Size & Timestamp Verification (4-Quadrant Truth Check)
+    if report.backup_verifications:
+        lines.append("\n[9] BACKUP FILE-SIZE & TIMESTAMP VERIFICATION (4-Quadrant Truth Check)")
+        for v in report.backup_verifications:
+            ts_str = v.latest_file_timestamp.strftime("%Y-%m-%d %H:%M UTC") if v.latest_file_timestamp else "none"
+            size_gib = v.total_file_bytes / (1024.0 ** 3)
+            lines.append(
+                f"  - [{v.severity}][{v.verdict}] {v.client}:{v.saveset_name} (job={v.job_id}, "
+                f"NW={v.nw_reported_status}, files={v.nonzero_file_count}/{v.file_count}, "
+                f"size={size_gib:.2f} GiB, latest_ts={ts_str})"
+            )
+            lines.append(f"      {v.summary}")
+
+    # 10. 14-Day Policy Backup Size Trending
+    if report.policy_trends:
+        days_w = report.policy_trends[0].days_window
+        lines.append(f"\n[10] {days_w}-DAY POLICY BACKUP SIZE TRENDING")
+        lines.append(
+            f"  {'Policy':<18} {'Scheds':>6} {'Clients':>7} {'Latest':>9} {'Avg/Day':>9} {'Peak':>9} "
+            f"{'14d Total':>10} {'PostComp':>9} {'Trend':>10}"
+        )
+        lines.append("  " + "-" * 96)
+        for pt in report.policy_trends:
+            arrow = "^" if pt.trend_direction == "up" else ("v" if pt.trend_direction == "down" else "=")
+            lines.append(
+                f"  {pt.policy_name:<18} {pt.schedule_count:>6} {pt.clients_count:>7} "
+                f"{pt.latest_day_logical_gib:>8.1f}G {pt.avg_daily_logical_gib:>8.1f}G "
+                f"{pt.peak_daily_logical_gib:>8.1f}G {pt.total_window_logical_gib:>9.1f}G "
+                f"{pt.total_window_post_comp_gib:>8.1f}G {arrow}{pt.delta_pct_vs_avg:>+6.1f}%"
+            )
+
     lines.append("\n" + "=" * 96)
     return "\n".join(lines)

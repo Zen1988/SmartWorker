@@ -117,6 +117,9 @@
         <button class="tab-btn active" role="tab" data-tab="tab-relief" id="tab-btn-relief">
           3-Tier Relief Plan <span id="count-relief" class="tab-count">0</span>
         </button>
+        <button class="tab-btn" role="tab" data-tab="tab-trends" id="tab-btn-trends">
+          2-Week Trends &amp; Verification <span id="count-trends" class="tab-count">0</span>
+        </button>
         <button class="tab-btn" role="tab" data-tab="tab-retry" id="tab-btn-retry">
           Auto-Retry &amp; Failures <span id="count-retry" class="tab-count">0</span>
         </button>
@@ -167,6 +170,42 @@
             <span>Runs only if Active Tier remains &ge; Source Trigger % after Tier 1 &amp; Tier 2 relief</span>
           </div>
           <div id="tier3-content"></div>
+        </div>
+      </div>
+
+      <!-- Tab 1b: 2-Week Policy & Tenant Trending + 4-Quadrant Backup File-Size Verification -->
+      <div id="tab-trends" class="tab-panel">
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>4-Quadrant Backup File-Size &amp; Timestamp Truth Verification</h3>
+            <span>Never trust NetWorker status alone — inspects actual file index sizes &amp; timestamps (0 bytes / missing file warns or flags Confirmed Issue)</span>
+          </div>
+          <div id="verification-kpis" class="health-kpi-grid" style="margin-bottom:12px;"></div>
+          <div id="verification-table"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>2-Week (14-Day) Protection Policy Backup Size Trending</h3>
+            <div class="self-actions">
+              <select id="trends-window-select" style="width:120px;">
+                <option value="7">7 Days (1 Wk)</option>
+                <option value="14" selected>14 Days (2 Wks)</option>
+                <option value="30">30 Days</option>
+              </select>
+              <button id="btn-refresh-trends" class="btn btn-secondary btn-sm" type="button">Refresh Trends</button>
+            </div>
+          </div>
+          <div id="trends-svg-chart" style="background:var(--surface-muted);border:1px solid var(--border);border-radius:var(--radius-sm);padding:14px;margin-bottom:12px;overflow-x:auto;"></div>
+          <div id="trends-policies-table"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Tenant / NetWorker Backup Schedule Size Summary (All Managed Tenants)</h3>
+            <span>Compares 2-week backup schedule size, policy count, and verified backup health across every NetWorker instance</span>
+          </div>
+          <div id="trends-tenants-table"></div>
         </div>
       </div>
 
@@ -336,6 +375,116 @@
             </div>
           </div>
           <div id="alert-preview-box"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>RFC 5424 Syslog Forwarding (Toggleable On/Off — UDP / TCP RFC 6587 / TLS RFC 5425)</h3>
+            <span>Forwards structured <code class="mono">[smartworker@49152]</code> events for backup verification, incidents &amp; retention gaps to your SIEM/Syslog</span>
+          </div>
+          <div class="control-row" style="background:var(--surface-muted);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px;margin-bottom:12px;">
+            <div class="control-group">
+              <div class="field">
+                <label for="syslog-enabled">Syslog Enabled</label>
+                <select id="syslog-enabled" style="width:110px;">
+                  <option value="false">Disabled (Off)</option>
+                  <option value="true">Enabled (On)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="syslog-host">Syslog Server Host</label>
+                <input id="syslog-host" type="text" value="127.0.0.1" style="width:160px;" />
+              </div>
+              <div class="field">
+                <label for="syslog-port">Port</label>
+                <input id="syslog-port" type="number" value="514" style="width:80px;" />
+              </div>
+              <div class="field">
+                <label for="syslog-proto">Protocol</label>
+                <select id="syslog-proto" style="width:120px;">
+                  <option value="udp">UDP (RFC 5426)</option>
+                  <option value="tcp">TCP (RFC 6587)</option>
+                  <option value="tls">TLS (RFC 5425)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="syslog-framing">TCP Framing</label>
+                <select id="syslog-framing" style="width:125px;">
+                  <option value="octet">Octet-Count</option>
+                  <option value="newline">Newline</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="syslog-severity">Min Severity</label>
+                <select id="syslog-severity" style="width:115px;">
+                  <option value="debug">debug (all)</option>
+                  <option value="info" selected>info</option>
+                  <option value="notice">notice</option>
+                  <option value="warning">warning</option>
+                  <option value="err">err</option>
+                  <option value="crit">crit</option>
+                </select>
+              </div>
+            </div>
+            <div class="actions">
+              <button id="btn-syslog-save" class="btn btn-secondary btn-sm" type="button">Save Syslog</button>
+              <button id="btn-syslog-preview" class="btn btn-secondary btn-sm" type="button">Preview RFC 5424</button>
+              <button id="btn-syslog-test" class="btn btn-primary btn-sm" type="button">Send Test Syslog</button>
+            </div>
+          </div>
+          <div id="syslog-preview-box"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Startup Login &amp; Periodic Monitoring Poller</h3>
+            <span>Configures SmartWorker to authenticate to NetWorker at least once on startup and poll monitoring + file-size verification automatically</span>
+          </div>
+          <div class="control-row" style="background:var(--surface-muted);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px;margin-bottom:12px;">
+            <div class="control-group">
+              <div class="field">
+                <label for="mon-enabled">Poller Enabled</label>
+                <select id="mon-enabled" style="width:110px;">
+                  <option value="true">Enabled</option>
+                  <option value="false">Disabled</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="mon-login-startup">Login on Startup</label>
+                <select id="mon-login-startup" style="width:140px;">
+                  <option value="true">Yes (At Least Once)</option>
+                  <option value="false">No</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="mon-interval">Poll Interval (min)</label>
+                <input id="mon-interval" type="number" min="0" max="1440" value="60" style="width:95px;" />
+              </div>
+              <div class="field">
+                <label for="mon-trend-days">Trend Window (d)</label>
+                <input id="mon-trend-days" type="number" min="1" max="90" value="14" style="width:95px;" />
+              </div>
+              <div class="field">
+                <label for="mon-verify-files">Verify Backup Files</label>
+                <select id="mon-verify-files" style="width:130px;">
+                  <option value="true">Yes (Size &amp; TS)</option>
+                  <option value="false">No</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="mon-emit-syslog">Emit Syslog on Poll</label>
+                <select id="mon-emit-syslog" style="width:110px;">
+                  <option value="true">Yes</option>
+                  <option value="false">No</option>
+                </select>
+              </div>
+            </div>
+            <div class="actions">
+              <button id="btn-mon-save" class="btn btn-secondary btn-sm" type="button">Save Polling</button>
+              <button id="btn-mon-poll-now" class="btn btn-primary btn-sm" type="button">Login &amp; Poll Now</button>
+            </div>
+          </div>
+          <div id="mon-status-box"></div>
         </div>
 
         <div class="tier-section">

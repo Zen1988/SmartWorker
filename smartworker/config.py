@@ -245,6 +245,36 @@ class AlertConfig:
 
 
 @dataclass(slots=True)
+class SyslogConfig:
+    """RFC 5424 Syslog forwarding configuration (toggleable on/off)."""
+
+    enabled: bool = False
+    host: str = "syslog.corp.local"
+    port: int = 514
+    protocol: str = "udp"  # udp (RFC 5426) | tcp (RFC 6587) | tls (RFC 5425)
+    tcp_framing: str = "octet"  # octet (RFC 6587 octet-counting) | newline
+    facility: int = 16  # 16 = local0 .. 23 = local7
+    app_name: str = "smartworker"
+    enterprise_id: int = 49152  # Private Enterprise Number for RFC 5424 Structured Data
+    verify_ssl: bool = True
+    min_severity: str = "info"  # debug | info | notice | warning | error | critical
+
+
+@dataclass(slots=True)
+class MonitoringConfig:
+    """Periodic monitoring poller (authenticates/logs in at least once & polls on schedule)."""
+
+    enabled: bool = True
+    login_on_startup: bool = True  # Verify NetWorker/DD login & run initial monitoring poll on startup
+    poll_interval_minutes: int = 60  # Poll monitoring at least once per interval (e.g. 60m or 1440m daily)
+    trend_window_days: int = 14  # 2-week policy backup size trending window
+    verify_backup_files: bool = True  # Inspect actual backed-up file sizes & timestamps (not NW status alone)
+    verification_lookback_hours: int = 24
+    emit_syslog_on_poll: bool = True
+    send_daily_email_on_poll: bool = False
+
+
+@dataclass(slots=True)
 class SmartWorkerConfig:
     db_path: str = "smartworker.db"
     require_quiet_window: bool = True
@@ -259,6 +289,8 @@ class SmartWorkerConfig:
     schedule_audit: ScheduleAuditConfig = field(default_factory=ScheduleAuditConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
     alerts: AlertConfig = field(default_factory=AlertConfig)
+    syslog: SyslogConfig = field(default_factory=SyslogConfig)
+    monitoring: MonitoringConfig = field(default_factory=MonitoringConfig)
     retry_rules: list[RetryRule] = field(default_factory=lambda: list(DEFAULT_RETRY_RULES))
 
     def resolve_password(self, env_var: str) -> str:
@@ -438,6 +470,32 @@ def load_config(path: str | Path | None = None) -> SmartWorkerConfig:
         include_critical_schedule_gaps=bool(alert_raw.get("include_critical_schedule_gaps", True)),
     )
 
+    sys_raw = data.get("syslog", {})
+    sys_cfg = SyslogConfig(
+        enabled=bool(sys_raw.get("enabled", False)),
+        host=str(sys_raw.get("host", "syslog.corp.local")),
+        port=int(sys_raw.get("port", 514)),
+        protocol=str(sys_raw.get("protocol", "udp")),
+        tcp_framing=str(sys_raw.get("tcp_framing", "octet")),
+        facility=int(sys_raw.get("facility", 16)),
+        app_name=str(sys_raw.get("app_name", "smartworker")),
+        enterprise_id=int(sys_raw.get("enterprise_id", 49152)),
+        verify_ssl=bool(sys_raw.get("verify_ssl", True)),
+        min_severity=str(sys_raw.get("min_severity", "info")),
+    )
+
+    mon_raw = data.get("monitoring", {})
+    mon_cfg = MonitoringConfig(
+        enabled=bool(mon_raw.get("enabled", True)),
+        login_on_startup=bool(mon_raw.get("login_on_startup", True)),
+        poll_interval_minutes=int(mon_raw.get("poll_interval_minutes", 60)),
+        trend_window_days=int(mon_raw.get("trend_window_days", 14)),
+        verify_backup_files=bool(mon_raw.get("verify_backup_files", True)),
+        verification_lookback_hours=int(mon_raw.get("verification_lookback_hours", 24)),
+        emit_syslog_on_poll=bool(mon_raw.get("emit_syslog_on_poll", True)),
+        send_daily_email_on_poll=bool(mon_raw.get("send_daily_email_on_poll", False)),
+    )
+
     rules = list(DEFAULT_RETRY_RULES)
     if retry_cfg.rules_file:
         rules_path = Path(retry_cfg.rules_file)
@@ -459,5 +517,7 @@ def load_config(path: str | Path | None = None) -> SmartWorkerConfig:
         schedule_audit=sched_cfg,
         security=sec_cfg,
         alerts=alert_cfg,
+        syslog=sys_cfg,
+        monitoring=mon_cfg,
         retry_rules=rules,
     )

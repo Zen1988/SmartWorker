@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from smartworker.adapters.base import DataDomainAdapter, NetWorkerAdapter
 from smartworker.models import (
     ActiveJob,
+    BackupJobOutcome,
     CloudTierCandidate,
     DataDomainStatus,
     FailedJob,
@@ -312,20 +313,124 @@ class MockEnvironment:
                 )
             )
 
-        # File index entries for app01:/data previous vs latest full
+        # File index entries with timestamps (for growth drill-down AND 4-quadrant backup file verification!)
         self.file_indexes: dict[str, list[FileIndexEntry]] = {
             "ss-app01-3": [
-                FileIndexEntry("/data/app/bin/server", int(12 * GIB)),
-                FileIndexEntry("/data/db/ledger.dat", int(350 * GIB)),
-                FileIndexEntry("/data/logs/app.log", int(46 * GIB)),
+                FileIndexEntry("/data/app/bin/server", int(12 * GIB), mtime=self.now - timedelta(days=7)),
+                FileIndexEntry("/data/db/ledger.dat", int(350 * GIB), mtime=self.now - timedelta(days=7)),
+                FileIndexEntry("/data/logs/app.log", int(46 * GIB), mtime=self.now - timedelta(days=7)),
             ],
             "ss-app01-4": [
-                FileIndexEntry("/data/app/bin/server", int(12 * GIB)),
-                FileIndexEntry("/data/db/ledger.dat", int(352 * GIB)),
-                FileIndexEntry("/data/logs/app.log", int(88 * GIB)),
-                FileIndexEntry("/data/dumps/prod_debug_20261212.tar", int(228 * GIB)),
+                FileIndexEntry("/data/app/bin/server", int(12 * GIB), mtime=self.now - timedelta(hours=3)),
+                FileIndexEntry("/data/db/ledger.dat", int(352 * GIB), mtime=self.now - timedelta(hours=3)),
+                FileIndexEntry("/data/logs/app.log", int(88 * GIB), mtime=self.now - timedelta(hours=3)),
+                FileIndexEntry("/data/dumps/prod_debug_20261212.tar", int(228 * GIB), mtime=self.now - timedelta(hours=3)),
             ],
+            "ss-ver-ok-web": [
+                FileIndexEntry("/var/www/html/app.bundle.js", int(18 * GIB), mtime=self.now - timedelta(hours=4)),
+                FileIndexEntry("/var/www/uploads/assets.tar", int(292 * GIB), mtime=self.now - timedelta(hours=4)),
+            ],
+            # NW reported SUCCESS, yet 0 bytes / empty file -> WARN_SUCCESS_NO_FILE!
+            "ss-ver-empty-ok": [
+                FileIndexEntry("/exports/staging/.keep", 0, mtime=self.now - timedelta(hours=5)),
+            ],
+            # NW reported FAILED (post-script/lock), yet 42.5 GiB valid RMAN piece exists -> WARN_FAIL_BUT_FILE_EXISTS!
+            "ss-ver-fail-hasfile": [
+                FileIndexEntry("RMAN:/oradata/arch_20261216_01.bkp", int(42.5 * GIB), mtime=self.now - timedelta(hours=2)),
+            ],
+            # NW reported FAILED and NO files exist -> CONFIRMED_ISSUE!
+            "ss-ver-fail-nofile": [],
         }
+
+        # Recent backup job outcomes demonstrating all 4 verification quadrants:
+        self.backup_outcomes: list[BackupJobOutcome] = [
+            BackupJobOutcome(
+                job_id="bk-ver-ok-1",
+                policy_name="Prod_Web",
+                workflow_name="wf_web_tier",
+                action_name="backup",
+                client="web-01.corp.local",
+                saveset_name="/var/www",
+                nw_status="success",
+                completed_at=self.now - timedelta(hours=4),
+                ssid="ss-ver-ok-web",
+                level="incr",
+                reported_size_gib=310.0,
+            ),
+            BackupJobOutcome(
+                job_id="bk-ver-warn-nofiles",
+                policy_name="Prod_FS",
+                workflow_name="wf_app_files",
+                action_name="backup",
+                client="app-empty-01.corp.local",
+                saveset_name="/exports/staging",
+                nw_status="success",
+                completed_at=self.now - timedelta(hours=5),
+                ssid="ss-ver-empty-ok",
+                level="incr",
+                reported_size_gib=0.0,
+            ),
+            BackupJobOutcome(
+                job_id="bk-ver-warn-fail-hasfile",
+                policy_name="Prod_DB",
+                workflow_name="wf_erp_oracle",
+                action_name="backup",
+                client="erp-db-01.corp.local",
+                saveset_name="RMAN:/oradata",
+                nw_status="failed",
+                completed_at=self.now - timedelta(hours=2),
+                ssid="ss-ver-fail-hasfile",
+                level="incr",
+                reported_size_gib=42.5,
+                error_message="Post-backup notification hook exited 1 (data stream completed)",
+            ),
+            BackupJobOutcome(
+                job_id="job-9002",
+                policy_name="Prod_DB",
+                workflow_name="wf_erp_oracle",
+                action_name="backup",
+                client="fin-db-02.corp.local",
+                saveset_name="RMAN:/oradata",
+                nw_status="failed",
+                completed_at=self.now - timedelta(hours=3),
+                ssid="ss-ver-fail-nofile",
+                level="full",
+                reported_size_gib=0.0,
+                error_message="ORA-01017: invalid username/password; logon denied (zero data written)",
+            ),
+        ]
+
+        # 14-day (2-week) daily backup volume history across Protection Policies for Policy Trending Dashboard
+        self.trend_savesets: list[SavesetRecord] = []
+        policy_profiles = [
+            ("Prod_DB", "wf_erp_oracle", "erp-db-01.corp.local", "RMAN:/oradata", 2400.0, 580.0, 4.2),
+            ("Prod_VM", "wf_vm_branch", "vcenter01.corp.local", "vm:branch", 1800.0, 220.0, 5.0),
+            ("Prod_Web", "wf_web_tier", "web-01.corp.local", "/var/www", 650.0, 115.0, 4.8),
+            ("Prod_FS", "wf_app_files", "app01.corp.local", "/data", 420.0, 55.0, 3.6),
+            ("Prod_Archive", "wf_dd02_steady", "arch-01.corp.local", "/archive", 900.0, 75.0, 5.5),
+        ]
+        for day_offset in range(13, -1, -1):
+            ts = self.now - timedelta(days=day_offset)
+            is_sunday = ts.weekday() == 6
+            growth_factor = 1.0 + (13 - day_offset) * 0.012  # slight realistic upward trend
+            for pol, wf, cli, ss_name, full_g, incr_g, comp in policy_profiles:
+                sz = (full_g if is_sunday else incr_g) * growth_factor
+                # Reflect app01 dump spike on most recent day
+                if pol == "Prod_FS" and day_offset == 0:
+                    sz += 260.0
+                self.trend_savesets.append(
+                    SavesetRecord(
+                        ssid=f"tr-{pol.lower()}-d{day_offset}",
+                        client=cli,
+                        saveset_name=ss_name,
+                        level="full" if is_sunday else "incr",
+                        completed_at=ts,
+                        logical_gib=round(sz, 1),
+                        post_comp_gib=round(sz / comp, 1),
+                        policy_name=pol,
+                        workflow_name=wf,
+                    )
+                )
 
         # Tier 1 Cleanup candidates: expired, old aborted (>48h), and recent aborted (<48h grace period)
         self.stale_savesets: list[StaleSaveset] = [
@@ -790,6 +895,15 @@ class MockNetWorkerAdapter(NetWorkerAdapter):
     ) -> tuple[bool, str]:
         target_id = f"{policy_name}/{workflow_name}/{action_name}"
         return True, f"[MOCK] Triggered immediate on-demand Full backup for '{target_id}'"
+
+    def verify_login(self) -> tuple[bool, str]:
+        return True, "[MOCK] Authenticated & verified NetWorker monitoring session"
+
+    def list_recent_backup_outcomes(self, since: datetime) -> list[BackupJobOutcome]:
+        return [o for o in self.env.backup_outcomes if o.completed_at >= since]
+
+    def list_recent_savesets_all_levels(self, since: datetime) -> list[SavesetRecord]:
+        return [s for s in self.env.trend_savesets if s.completed_at >= since]
 
 
 class MockDataDomainAdapter(DataDomainAdapter):

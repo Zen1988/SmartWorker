@@ -15,6 +15,7 @@ from smartworker.adapters.base import AdapterError, NetWorkerAdapter
 from smartworker.config import NetWorkerConfig
 from smartworker.models import (
     ActiveJob,
+    BackupJobOutcome,
     CloudTierCandidate,
     FailedJob,
     FileIndexEntry,
@@ -593,3 +594,57 @@ class NetWorkerRestAdapter(NetWorkerAdapter):
             body={"actions": [{"name": action_name, "level": "full"}]},
         )
         return True, f"REST POST started immediate Full backup for '{policy_name}/{workflow_name}/{action_name}'"
+
+    def list_recent_backup_outcomes(self, since: datetime) -> list[BackupJobOutcome]:
+        payload = self._request("GET", "/jobs?q=type:save job")
+        outcomes: list[BackupJobOutcome] = []
+        for item in payload.get("jobs", []):
+            comp_at = _parse_nw_time(item.get("endTime") or item.get("startTime"))
+            if comp_at < since:
+                continue
+            status_raw = str(item.get("completionStatus", "")).lower()
+            if status_raw not in ("succeeded", "failed", "succeeded with warning"):
+                continue
+            nw_status = "success" if status_raw.startswith("succeeded") else "failed"
+            size_obj = item.get("dataSize", item.get("size", 0))
+            size_b = float(size_obj.get("value", 0.0) if isinstance(size_obj, dict) else (size_obj or 0.0))
+            outcomes.append(
+                BackupJobOutcome(
+                    job_id=str(item.get("id", "")),
+                    policy_name=str(item.get("policyName", "")),
+                    workflow_name=str(item.get("workflowName", "")),
+                    action_name=str(item.get("actionName", "backup")),
+                    client=str(item.get("clientHostname", item.get("name", ""))),
+                    saveset_name=str(item.get("saveSetName", item.get("name", "All"))),
+                    nw_status=nw_status,
+                    completed_at=comp_at,
+                    ssid=str(item.get("saveSetId", item.get("shortId", ""))),
+                    level=str(item.get("level", "incr")).lower(),
+                    reported_size_gib=size_b / BYTES_PER_GIB,
+                    error_message=str(item.get("message", "")),
+                )
+            )
+        return outcomes
+
+    def list_recent_savesets_all_levels(self, since: datetime) -> list[SavesetRecord]:
+        payload = self._request("GET", "/backups")
+        records: list[SavesetRecord] = []
+        for item in payload.get("backups", []):
+            completed = _parse_nw_time(item.get("completionTime") or item.get("creationTime"))
+            if completed < since:
+                continue
+            size_obj = item.get("size", {})
+            size_bytes = float(size_obj.get("value", 0.0) if isinstance(size_obj, dict) else (size_obj or 0.0))
+            records.append(
+                SavesetRecord(
+                    ssid=str(item.get("id", item.get("shortId", ""))),
+                    client=str(item.get("clientHostname", "")),
+                    saveset_name=str(item.get("name", "")),
+                    level=str(item.get("level", "incr")).lower(),
+                    completed_at=completed,
+                    logical_gib=size_bytes / BYTES_PER_GIB,
+                    policy_name=str(item.get("policyName", "")),
+                    workflow_name=str(item.get("workflowName", "")),
+                )
+            )
+        return records

@@ -17,6 +17,7 @@ from smartworker.adapters.base import AdapterError, NetWorkerAdapter
 from smartworker.config import NetWorkerConfig
 from smartworker.models import (
     ActiveJob,
+    BackupJobOutcome,
     CloudTierCandidate,
     FailedJob,
     FileIndexEntry,
@@ -179,19 +180,28 @@ def parse_nsrinfo_verbose(text: str) -> list[FileIndexEntry]:
 
     Example lines:
       /data/dumps/export_20261212.tar, size=212600881152, off=0, app=backup(1)
-      /data/logs/app.log, size=45097156608, ...
+      /data/logs/app.log, size=45097156608, mtime=1765500000, ...
     """
     entries: list[FileIndexEntry] = []
     pattern = re.compile(r"^(?P<path>.+?),\s*size=(?P<size>\d+)", re.IGNORECASE)
+    mtime_pat = re.compile(r"mtime=(\d+)", re.IGNORECASE)
     for line in text.splitlines():
         line = line.strip()
         match = pattern.match(line)
         if not match:
             continue
+        mtime_dt: datetime | None = None
+        mm = mtime_pat.search(line)
+        if mm:
+            try:
+                mtime_dt = datetime.fromtimestamp(int(mm.group(1)), tz=timezone.utc)
+            except (ValueError, OSError):
+                mtime_dt = None
         entries.append(
             FileIndexEntry(
                 path=match.group("path").strip(),
                 size_bytes=int(match.group("size")),
+                mtime=mtime_dt,
             )
         )
     return entries
@@ -373,6 +383,65 @@ class NetWorkerCliAdapter(NetWorkerAdapter):
             ]
         )
         return parse_mminfo_csv(out)
+
+    def list_recent_savesets_all_levels(self, since: datetime) -> list[SavesetRecord]:
+        """Return savesets across all levels (full + incr + logs) for 14-day policy trending."""
+        since_str = since.strftime("%m/%d/%Y %H:%M:%S")
+        out = self._run_cmd(
+            [
+                self._bin("mminfo"),
+                "-xc|",
+                "-q",
+                f"savetime>={since_str}",
+                "-r",
+                "ssid,client,name,level,savetime(22),totalsize,pool,nsavetime",
+            ]
+        )
+        return parse_mminfo_csv(out)
+
+    def list_recent_backup_outcomes(self, since: datetime) -> list[BackupJobOutcome]:
+        """Query completed save jobs (succeeded & failed) via `jobquery` for file-level truth verification."""
+        query = ". type: save job\nprint\n"
+        out = self._run_cmd([self._bin("jobquery")], stdin_text=query)
+        outcomes: list[BackupJobOutcome] = []
+        for blk in parse_nsradmin_blocks(out):
+            state = blk.get("job state", "").upper()
+            if state == "ACTIVE":
+                continue
+            comp = blk.get("completion status", "").strip().lower()
+            if comp not in ("succeeded", "success", "failed", "aborted", "completed"):
+                continue
+            end_ts = blk.get("end time", "") or blk.get("start time", "")
+            completed_at = (
+                datetime.fromtimestamp(int(end_ts), tz=timezone.utc)
+                if end_ts.isdigit()
+                else datetime.now(timezone.utc)
+            )
+            if completed_at < since:
+                continue
+            nw_status = "success" if comp in ("succeeded", "success", "completed") else "failed"
+            size_str = blk.get("size", blk.get("amount of data", "0")) or "0"
+            try:
+                size_gib = float(re.sub(r"[^0-9.]", "", size_str) or "0") / BYTES_PER_GIB
+            except ValueError:
+                size_gib = 0.0
+            outcomes.append(
+                BackupJobOutcome(
+                    job_id=blk.get("job id", ""),
+                    policy_name=blk.get("policy name", ""),
+                    workflow_name=blk.get("workflow name", ""),
+                    action_name=blk.get("action name", "backup"),
+                    client=blk.get("host", blk.get("name", "")),
+                    saveset_name=blk.get("save set name", blk.get("saveset", "All")),
+                    nw_status=nw_status,
+                    completed_at=completed_at,
+                    ssid=blk.get("ssid", blk.get("save set id", "")),
+                    level=(blk.get("level", "incr") or "incr").lower(),
+                    reported_size_gib=round(size_gib, 3),
+                    error_message=blk.get("error message", ""),
+                )
+            )
+        return outcomes
 
     def get_file_index_entries(
         self, client: str, saveset_name: str, ssid: str

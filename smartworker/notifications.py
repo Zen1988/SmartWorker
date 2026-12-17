@@ -88,6 +88,22 @@ def _extract_genuine_failures(report: RunReport, cfg: AlertConfig) -> tuple[list
                 }
             )
 
+    # Also include CONFIRMED_ISSUE from 4-quadrant file-size/timestamp verification
+    seen_ids = {g["job_id"] for g in genuine}
+    for v in report.backup_verifications:
+        if v.verdict == "CONFIRMED_ISSUE" and v.job_id not in seen_ids:
+            genuine.append(
+                {
+                    "job_id": v.job_id,
+                    "tree_id": f"{v.policy_name}/{v.workflow_name}",
+                    "client": v.client,
+                    "decision": "CONFIRMED_ISSUE",
+                    "category": "file_verification",
+                    "reason": v.summary,
+                }
+            )
+            seen_ids.add(v.job_id)
+
     return genuine, suppressed_fp
 
 
@@ -100,6 +116,7 @@ def build_alert_evaluation(
 ) -> AlertEvaluation:
     """Evaluate a RunReport and render plain-text + HTML email bodies for genuine failures."""
     genuine, suppressed_fp = _extract_genuine_failures(report, cfg)
+    verify_warnings = [v for v in report.backup_verifications if v.severity == "WARNING"]
     crit_incidents = [i for i in report.incidents if i.severity == "CRITICAL"] if cfg.include_critical_incidents else []
     crit_gaps = [g for g in report.schedule_gaps if g.severity == "CRITICAL"] if cfg.include_critical_schedule_gaps else []
 
@@ -117,6 +134,7 @@ def build_alert_evaluation(
         f"Run ID: {report.run_id} | Mode: {report.mode} | Time: {report.started_at.isoformat()}",
         "-" * 76,
         f"Genuine Backup Failures : {len(genuine)}",
+        f"File Verification Warnings (Inspect, not confirmed outage): {len(verify_warnings)}",
         f"Suppressed False-Positives (Schedule Conflicts): {suppressed_fp}",
         f"Critical Incidents      : {len(crit_incidents)}",
         f"Critical Retention/Coverage Gaps: {len(crit_gaps)}",
@@ -128,6 +146,16 @@ def build_alert_evaluation(
         for f in genuine:
             tlines.append(f"  - [{f['decision']}] {f['client']} | {f['tree_id']} (job={f['job_id']})")
             tlines.append(f"      Reason: {f['reason']}")
+        tlines.append("")
+
+    if verify_warnings:
+        tlines.append("1b) BACKUP FILE-SIZE VERIFICATION WARNINGS (Advisory — Review File Completeness):")
+        for vw in verify_warnings:
+            tlines.append(
+                f"  - [{vw.verdict}] {vw.client}:{vw.saveset_name} (NW={vw.nw_reported_status}, "
+                f"files={vw.nonzero_file_count}/{vw.file_count}, bytes={vw.total_file_bytes})"
+            )
+            tlines.append(f"      Detail: {vw.summary}")
         tlines.append("")
 
     if crit_incidents:
@@ -167,6 +195,12 @@ def build_alert_evaluation(
         f"<td style='padding:6px;border-bottom:1px solid #e2e8f0;'>{_h(f['reason'])}</td></tr>"
         for f in genuine
     )
+    warn_rows = "".join(
+        f"<tr><td style='padding:6px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#b45309;font-weight:700;'>{_h(vw.verdict)}</td>"
+        f"<td style='padding:6px;border-bottom:1px solid #e2e8f0;font-family:monospace;'>{_h(vw.client)}:{_h(vw.saveset_name)}</td>"
+        f"<td style='padding:6px;border-bottom:1px solid #e2e8f0;'>{_h(vw.summary)}</td></tr>"
+        for vw in verify_warnings
+    )
     gap_rows = "".join(
         f"<tr><td style='padding:6px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#b91c1c;font-weight:700;'>{_h(g.gap_type)}</td>"
         f"<td style='padding:6px;border-bottom:1px solid #e2e8f0;font-family:monospace;'>{_h(g.client)}</td>"
@@ -187,6 +221,7 @@ def build_alert_evaluation(
   <p style="margin:0 0 16px;color:#475569;font-size:13px;">Run {_h(report.run_id)} &middot; {_h(report.started_at.isoformat())} &middot; Suppressed {suppressed_fp} schedule-conflict false positive(s)</p>
   {inc_rows}
   {"<h3 style='margin:16px 0 8px;'>Genuine Backup Failures (" + str(len(genuine)) + ")</h3><table style='width:100%;border-collapse:collapse;font-size:13px;'><thead><tr style='background:#f1f5f9;text-align:left;'><th style='padding:6px;'>Decision</th><th style='padding:6px;'>Client / Workflow</th><th style='padding:6px;'>Reason</th></tr></thead><tbody>" + fail_rows + "</tbody></table>" if genuine else "<p style='color:#047857;'><strong>Zero genuine backup failures detected.</strong></p>"}
+  {"<h3 style='margin:16px 0 8px;color:#b45309;'>Backup File Verification Warnings (" + str(len(verify_warnings)) + ")</h3><table style='width:100%;border-collapse:collapse;font-size:13px;'><thead><tr style='background:#fffbeb;text-align:left;'><th style='padding:6px;'>Verdict</th><th style='padding:6px;'>Client / Saveset</th><th style='padding:6px;'>Detail</th></tr></thead><tbody>" + warn_rows + "</tbody></table>" if verify_warnings else ""}
   {"<h3 style='margin:16px 0 8px;'>Critical Retention &amp; Coverage Gaps (" + str(len(crit_gaps)) + ")</h3><table style='width:100%;border-collapse:collapse;font-size:13px;'><thead><tr style='background:#f1f5f9;text-align:left;'><th style='padding:6px;'>Gap</th><th style='padding:6px;'>Client</th><th style='padding:6px;'>Issue &amp; Fix</th></tr></thead><tbody>" + gap_rows + "</tbody></table>" if crit_gaps else ""}
 </div></body></html>"""
 
