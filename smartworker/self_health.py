@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from smartworker.db import StateStore
+from smartworker.db_backend import check_postgres_health, is_postgres_dsn, sanitize_pg_schema
 
 log = logging.getLogger(__name__)
 
@@ -46,11 +47,13 @@ class SelfCheckResult:
     consecutive_failures: int
     stale_since_last_success: bool
     issues: list[str] = field(default_factory=list)
+    db_backend: str = "sqlite"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "checked_at": self.checked_at.isoformat(),
             "status": self.status,
+            "db_backend": self.db_backend,
             "sqlite_ok": self.sqlite_ok,
             "sqlite_message": self.sqlite_message,
             "recovered_from_corruption": self.recovered_from_corruption,
@@ -69,11 +72,15 @@ class SelfCheckResult:
 
 
 def check_sqlite_integrity(db_path: str | Path) -> tuple[bool, str]:
-    """Run SQLite `PRAGMA integrity_check` against `db_path`.
+    """Verify database health: `PRAGMA integrity_check` for SQLite or `SELECT 1` primary check for PostgreSQL.
 
     Returns `(is_ok, message)`.
     """
     path_str = str(db_path)
+    if is_postgres_dsn(path_str):
+        ok, msg, _in_rec = check_postgres_health(path_str)
+        return ok, msg
+
     if path_str == ":memory:":
         return True, "in-memory SQLite ok"
 
@@ -102,9 +109,15 @@ def check_sqlite_integrity(db_path: str | Path) -> tuple[bool, str]:
                 pass
 
 
-def quarantine_and_reinit_sqlite(db_path: str | Path, now: datetime | None = None) -> tuple[str | None, str]:
+def quarantine_and_reinit_sqlite(
+    db_path: str | Path, now: datetime | None = None, pg_schema: str | None = None
+) -> tuple[str | None, str]:
     """Move a corrupted SQLite DB (+ WAL/SHM files) to a timestamped quarantine file and reinitialize schema."""
     path_str = str(db_path)
+    if is_postgres_dsn(path_str):
+        store = StateStore(path_str, pg_schema=sanitize_pg_schema(pg_schema) if pg_schema else None)
+        store.close()
+        return None, "Verified PostgreSQL schema (remote PG clusters are not file-quarantined)"
     if path_str == ":memory:":
         return None, "in-memory database cannot be quarantined"
 
@@ -306,46 +319,52 @@ class SelfMetricsRegistry:
         resync_ok: bool | None = None
         resync_msg = ""
 
-        # 1. SQLite integrity check & automatic self-healing
+        # 1. Database integrity/connectivity check & SQLite automatic self-healing
+        is_pg = is_postgres_dsn(db_path)
+        db_backend = "postgresql" if is_pg else "sqlite"
         sqlite_ok, sqlite_msg = check_sqlite_integrity(db_path)
         if not sqlite_ok:
-            log.error("SQLite corruption detected on %s: %s — initiating auto-recovery", db_path, sqlite_msg)
-            issues.append(f"SQLite corruption detected: {sqlite_msg}")
-            try:
-                quarantined_path, reinit_msg = quarantine_and_reinit_sqlite(db_path, now=now_dt)
-                recovered = True
-                sqlite_ok, verify_msg = check_sqlite_integrity(db_path)
-                sqlite_msg = f"Auto-recovered ({reinit_msg}; post-check={verify_msg})"
-                with self._lock:
-                    self.db_recoveries_total += 1
-                    self.recovery_history.append(
-                        {
-                            "recovered_at": now_dt.isoformat(),
-                            "quarantined_path": quarantined_path,
-                            "reason": issues[0],
-                        }
-                    )
+            if is_pg:
+                log.error("PostgreSQL healthcheck failed: %s", sqlite_msg)
+                issues.append(f"PostgreSQL connectivity/primary check failed: {sqlite_msg}")
+            else:
+                log.error("SQLite corruption detected on %s: %s — initiating auto-recovery", db_path, sqlite_msg)
+                issues.append(f"SQLite corruption detected: {sqlite_msg}")
+                try:
+                    quarantined_path, reinit_msg = quarantine_and_reinit_sqlite(db_path, now=now_dt)
+                    recovered = True
+                    sqlite_ok, verify_msg = check_sqlite_integrity(db_path)
+                    sqlite_msg = f"Auto-recovered ({reinit_msg}; post-check={verify_msg})"
+                    with self._lock:
+                        self.db_recoveries_total += 1
+                        self.recovery_history.append(
+                            {
+                                "recovered_at": now_dt.isoformat(),
+                                "quarantined_path": quarantined_path,
+                                "reason": issues[0],
+                            }
+                        )
 
-                # Immediately restart initial setup & pull live data from NetWorker + DD
-                if bootstrap_resync_fn is not None:
-                    try:
-                        resync_ok, resync_msg = bootstrap_resync_fn()
-                        if not resync_ok:
-                            issues.append(f"Post-recovery bootstrap resync failed: {resync_msg}")
-                    except Exception as exc:
-                        resync_ok = False
-                        resync_msg = f"Bootstrap resync error: {exc}"
-                        issues.append(resync_msg)
-            except Exception as exc:
-                sqlite_ok = False
-                sqlite_msg = f"Auto-recovery failed: {exc}"
-                issues.append(sqlite_msg)
+                    # Immediately restart initial setup & pull live data from NetWorker + DD
+                    if bootstrap_resync_fn is not None:
+                        try:
+                            resync_ok, resync_msg = bootstrap_resync_fn()
+                            if not resync_ok:
+                                issues.append(f"Post-recovery bootstrap resync failed: {resync_msg}")
+                        except Exception as exc:
+                            resync_ok = False
+                            resync_msg = f"Bootstrap resync error: {exc}"
+                            issues.append(resync_msg)
+                except Exception as exc:
+                    sqlite_ok = False
+                    sqlite_msg = f"Auto-recovery failed: {exc}"
+                    issues.append(sqlite_msg)
 
-        # 2. DB file size & disk free space check
+        # 2. DB file size & disk free space check (SQLite local file only)
         db_size = 0
         disk_free_gib = 0.0
         path_str = str(db_path)
-        if path_str != ":memory:":
+        if (not is_pg) and path_str != ":memory:":
             p = Path(path_str)
             if p.exists():
                 db_size = p.stat().st_size
@@ -417,6 +436,7 @@ class SelfMetricsRegistry:
                 consecutive_failures=consec_fail,
                 stale_since_last_success=stale_success,
                 issues=issues,
+                db_backend=db_backend,
             )
             self.last_self_check = result
             return result

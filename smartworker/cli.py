@@ -77,7 +77,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("-c", "--config", help="Path to single-instance smartworker.toml config file")
     p_serve.add_argument("--instances-dir", help="Directory containing one .toml config per NetWorker instance")
     p_serve.add_argument("--data-dir", help="Base directory for isolated per-instance SQLite databases")
-    p_serve.add_argument("--db", help="Override SQLite DB path (single-instance mode)")
+    p_serve.add_argument("--db", help="Override SQLite DB path or PostgreSQL URL (single-instance mode)")
+    p_serve.add_argument("--db-url", help="HA PostgreSQL connection URL (e.g. postgresql://user:pass@pg1:5432,pg2:5432/smartworker?target_session_attrs=read-write)")
     p_serve.add_argument(
         "--mock",
         action="store_true",
@@ -88,7 +89,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--multi-mock",
         action="store_true",
         default=None,
-        help="Boot 2 isolated mock NetWorker instances (nw-prod-1 & nw-prod-2) with separate SQLite DBs",
+        help="Boot 2 isolated mock NetWorker instances (nw-prod-1 & nw-prod-2) with separate SQLite DBs or PG schemas",
     )
     p_serve.add_argument(
         "--live",
@@ -97,9 +98,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # `self-check` command (SQLite integrity verification + auto-recovery & live data resync)
-    p_sc = sub.add_parser("self-check", help="Run SQLite integrity check and auto-recover + re-pull live data if corrupted")
+    p_sc = sub.add_parser("self-check", help="Run DB healthcheck (SQLite integrity + auto-recovery or PostgreSQL primary check)")
     p_sc.add_argument("-c", "--config", help="Path to smartworker.toml config file")
-    p_sc.add_argument("--db", help="Override SQLite DB path")
+    p_sc.add_argument("--db", help="Override SQLite DB path or PostgreSQL URL")
     p_sc.add_argument("--mock", action="store_true", help="Use mock simulator for bootstrap resync if recovery triggers")
     p_sc.add_argument("--json", dest="json_out", action="store_true", help="Print JSON output")
 
@@ -114,23 +115,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_onb.add_argument("--full-gib", type=float, default=500.0, help="Estimated full backup size in GiB for DD placement")
     p_onb.add_argument("--apply", action="store_true", help="Provision directly into NetWorker (default is dry-run plan)")
     p_onb.add_argument("-c", "--config", help="Path to smartworker.toml config file")
-    p_onb.add_argument("--db", help="Override SQLite DB path")
+    p_onb.add_argument("--db", help="Override SQLite DB path or PostgreSQL URL")
     p_onb.add_argument("--mock", action="store_true", help="Run against built-in mock NetWorker + Data Domains")
     p_onb.add_argument("--json", dest="json_out", action="store_true", help="Print structured JSON output")
+
+    import os as _os
+    default_auth_db = (
+        _os.environ.get("SMARTWORKER_AUTH_DB_URL")
+        or _os.environ.get("SMARTWORKER_DB_URL")
+        or _os.environ.get("SMARTWORKER_AUTH_DB")
+        or "/tmp/smartworker_data/auth_vault.db"
+    )
 
     # `reset-admin-password` command (Local break-glass recovery if locked out / forgot admin login)
     p_reset = sub.add_parser(
         "reset-admin-password",
         help="Local break-glass recovery: unlock admin account, revoke sessions, and generate a new strong password",
     )
-    p_reset.add_argument("--auth-db", default="/tmp/smartworker_data/auth_vault.db", help="Path to encrypted auth_vault.db")
+    p_reset.add_argument("--auth-db", default=default_auth_db, help="Path to auth_vault.db or PostgreSQL URL")
     p_reset.add_argument("--username", default="admin", help="Admin username to recover (default: admin)")
     p_reset.add_argument("--length", type=int, default=20, help="Generated password length (default: 20)")
     p_reset.add_argument("--json", dest="json_out", action="store_true", help="Print JSON output")
 
     # `create-user` command (Local CLI user provisioning with least-privilege RBAC role)
     p_cu = sub.add_parser("create-user", help="Create a SmartWorker RBAC user locally")
-    p_cu.add_argument("--auth-db", default="/tmp/smartworker_data/auth_vault.db", help="Path to encrypted auth_vault.db")
+    p_cu.add_argument("--auth-db", default=default_auth_db, help="Path to auth_vault.db or PostgreSQL URL")
     p_cu.add_argument("--username", required=True, help="Username to create")
     p_cu.add_argument("--role", choices=["viewer", "operator", "senior_operator", "admin"], default="operator")
     p_cu.add_argument("--display-name", default="", help="Display name")
@@ -138,8 +147,18 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # `unlock-user` command
     p_ul = sub.add_parser("unlock-user", help="Unlock a locked-out SmartWorker user locally")
-    p_ul.add_argument("--auth-db", default="/tmp/smartworker_data/auth_vault.db", help="Path to encrypted auth_vault.db")
+    p_ul.add_argument("--auth-db", default=default_auth_db, help="Path to auth_vault.db or PostgreSQL URL")
     p_ul.add_argument("--username", required=True, help="Username to unlock")
+
+    # `migrate-sqlite-to-pg` command (One-shot migration from single-node SQLite -> HA PostgreSQL cluster)
+    p_mig = sub.add_parser(
+        "migrate-sqlite-to-pg",
+        help="Migrate existing SQLite auth_vault.db and/or instance smartworker.db data into an HA PostgreSQL database",
+    )
+    p_mig.add_argument("--pg-url", required=True, help="Target PostgreSQL URL (postgresql://user:pass@host:5432/smartworker)")
+    p_mig.add_argument("--auth-db", help="Source SQLite auth_vault.db path (migrates RBAC users, encrypted vault secrets, audit log)")
+    p_mig.add_argument("--state-db", help="Source SQLite smartworker.db path for one NetWorker instance")
+    p_mig.add_argument("--instance-id", default="nw-prod-1", help="Instance ID / PG schema target for --state-db (default: nw-prod-1)")
 
     return parser
 
@@ -274,6 +293,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         instances_dir=args.instances_dir,
         data_dir=args.data_dir,
         multi_mock=multi_mock,
+        db_url=args.db_url,
     )
     uvicorn.run(asgi_app, host=args.host, port=args.port, log_level="info")
     return 0
@@ -333,9 +353,11 @@ def _cmd_onboard(args: argparse.Namespace) -> int:
 
 
 def _cmd_reset_admin_password(args: argparse.Namespace) -> int:
+    from smartworker.db_backend import redact_dsn
     from smartworker.security import AuthVaultStore
 
     store = AuthVaultStore(args.auth_db)
+    safe_target = redact_dsn(args.auth_db)
     try:
         pwd, user = store.local_breakglass_reset_admin(
             username=args.username,
@@ -350,7 +372,8 @@ def _cmd_reset_admin_password(args: argparse.Namespace) -> int:
                         "role": user["role"],
                         "generated_password": pwd,
                         "must_change_password": True,
-                        "auth_db": args.auth_db,
+                        "auth_db": safe_target,
+                        "db_backend": store.backend,
                     },
                     indent=2,
                 )
@@ -359,7 +382,7 @@ def _cmd_reset_admin_password(args: argparse.Namespace) -> int:
             print("=" * 72)
             print(" SmartWorker LOCAL BREAK-GLASS ADMIN RECOVERY")
             print("=" * 72)
-            print(f"  Auth Vault DB : {args.auth_db}")
+            print(f"  Auth Vault DB : {safe_target} ({store.backend})")
             print(f"  Username      : {user['username']} (role={user['role']}, unlocked=True)")
             print(f"  New Password  : {pwd}")
             print("  NOTE: All previous sessions were revoked. Store this password in CyberArk or change it on login.")
@@ -405,6 +428,119 @@ def _cmd_unlock_user(args: argparse.Namespace) -> int:
         store.close()
 
 
+def migrate_sqlite_to_postgres(
+    pg_url: str,
+    auth_db_path: str | Path | None = None,
+    state_db_path: str | Path | None = None,
+    instance_id: str = "nw-prod-1",
+    crypto: Any | None = None,
+) -> dict[str, Any]:
+    """Copy SQLite auth_vault.db and/or instance smartworker.db rows into PostgreSQL schemas idempotently."""
+    from smartworker.db_backend import redact_dsn, sanitize_pg_schema
+    from smartworker.security import AuthVaultStore
+
+    summary: dict[str, Any] = {
+        "target_pg": redact_dsn(pg_url),
+        "auth_tables_copied": {},
+        "state_tables_copied": {},
+    }
+
+    if auth_db_path:
+        src_auth = AuthVaultStore(auth_db_path, crypto=crypto)
+        dst_auth = AuthVaultStore(pg_url, crypto=src_auth.crypto, pg_schema="sw_auth")
+        try:
+            for tbl, pk in (
+                ("auth_users", "username"),
+                ("vault_secrets", "secret_key"),
+                ("managed_instances", "instance_id"),
+                ("security_audit_log", None),
+            ):
+                rows = src_auth.conn.execute(f"SELECT * FROM {tbl}").fetchall()
+                copied = 0
+                for r in rows:
+                    d = dict(r)
+                    if pk is None and "id" in d:
+                        d.pop("id", None)
+                    cols = list(d.keys())
+                    ph = ", ".join("?" for _ in cols)
+                    col_sql = ", ".join(cols)
+                    if pk:
+                        updates = ", ".join(f"{c} = excluded.{c}" for c in cols if c != pk)
+                        sql = f"INSERT INTO {tbl} ({col_sql}) VALUES ({ph}) ON CONFLICT({pk}) DO UPDATE SET {updates}"
+                    else:
+                        sql = f"INSERT INTO {tbl} ({col_sql}) VALUES ({ph})"
+                    dst_auth.conn.execute(sql, tuple(d[c] for c in cols))
+                    copied += 1
+                dst_auth.conn.commit()
+                summary["auth_tables_copied"][tbl] = copied
+        finally:
+            src_auth.close()
+            dst_auth.close()
+
+    if state_db_path:
+        schema = sanitize_pg_schema(instance_id)
+        src_st = StateStore(state_db_path)
+        dst_st = StateStore(pg_url, pg_schema=schema)
+        try:
+            for tbl, pk in (
+                ("runs", "run_id"),
+                ("workflow_state", "tree_id"),
+                ("saveset_history", "ssid"),
+                ("dd_snapshots", None),
+                ("drift_events", None),
+                ("pending_reclaims", None),
+                ("steering_decisions", None),
+                ("retry_history", None),
+                ("growth_anomalies", None),
+                ("cleanup_decisions", None),
+                ("maintenance_actions", None),
+                ("cloud_tier_decisions", None),
+                ("incidents", None),
+                ("schedule_conflicts", None),
+                ("schedule_gaps", None),
+                ("schedule_changes", None),
+                ("alert_history", None),
+            ):
+                rows = src_st.conn.execute(f"SELECT * FROM {tbl}").fetchall()
+                copied = 0
+                for r in rows:
+                    d = dict(r)
+                    if pk is None and "id" in d:
+                        d.pop("id", None)
+                    cols = list(d.keys())
+                    ph = ", ".join("?" for _ in cols)
+                    col_sql = ", ".join(cols)
+                    if pk:
+                        updates = ", ".join(f"{c} = excluded.{c}" for c in cols if c != pk)
+                        sql = f"INSERT INTO {tbl} ({col_sql}) VALUES ({ph}) ON CONFLICT({pk}) DO UPDATE SET {updates}"
+                    else:
+                        sql = f"INSERT INTO {tbl} ({col_sql}) VALUES ({ph})"
+                    dst_st.conn.execute(sql, tuple(d[c] for c in cols))
+                    copied += 1
+                dst_st.conn.commit()
+                summary["state_tables_copied"][tbl] = copied
+            summary["state_pg_schema"] = schema
+        finally:
+            src_st.close()
+            dst_st.close()
+
+    return summary
+
+
+def _cmd_migrate_sqlite_to_pg(args: argparse.Namespace) -> int:
+    if not args.auth_db and not args.state_db:
+        print("Error: specify at least one of --auth-db or --state-db to migrate.", file=sys.stderr)
+        return 1
+    summary = migrate_sqlite_to_postgres(
+        pg_url=args.pg_url,
+        auth_db_path=args.auth_db,
+        state_db_path=args.state_db,
+        instance_id=args.instance_id,
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -430,6 +566,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_create_user(args)
     if args.command == "unlock-user":
         return _cmd_unlock_user(args)
+    if args.command == "migrate-sqlite-to-pg":
+        return _cmd_migrate_sqlite_to_pg(args)
     return 1
 
 

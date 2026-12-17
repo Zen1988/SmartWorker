@@ -69,6 +69,10 @@ Zero external Python runtime dependencies (pure Python 3.11+ stdlib + SQLite) so
 16. **Toggleable RFC 5424 Syslog Forwarding & Startup-Login Periodic Monitoring Poller**
     * Latest IETF **RFC 5424** structured-data syslog emitter (`[smartworker@49152 ...]`) supporting UDP (RFC 5426), TCP octet-counting/newline (RFC 6587), and TLS (RFC 5425), toggleable on/off via `[syslog]`, `PUT /api/v1/syslog/config`, and the Admin UI.
     * Configurable startup login & periodic monitoring poller (`[monitoring]` / `login_on_startup = true` / `POST /api/v1/monitoring/poll-now`) so SmartWorker logs into NetWorker at least once automatically to poll health, policy trends, and file-size verifications.
+17. **High-Availability PostgreSQL Cluster Backend & Stateless Multi-Replica Scaling**
+    * Run 2+ stateless SmartWorker containers behind a load balancer backed by a PostgreSQL cluster (`SMARTWORKER_DB_URL=postgresql://user:pass@pg1:5432,pg2:5432/smartworker?target_session_attrs=read-write` + shared `SMARTWORKER_VAULT_KEY`) so rolling OS/image patching never loses RBAC users, active sessions, vaulted secrets, managed instances, or run history.
+    * Shared RBAC, sessions, encrypted vault, and instance registry live in PostgreSQL schema `sw_auth`; each NetWorker tenant gets its own isolated PostgreSQL schema (`sw_<instance_id>`).
+    * Built-in PostgreSQL advisory locks prevent duplicate monitoring polls across replicas, and `smartworker migrate-sqlite-to-pg` migrates existing SQLite installs to PostgreSQL in one command (see `docker-compose.ha-postgres.yml`).
 
 ---
 

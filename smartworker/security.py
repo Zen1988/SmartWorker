@@ -25,7 +25,6 @@ import hmac
 import json
 import os
 import secrets
-import sqlite3
 import ssl
 import string
 import urllib.error
@@ -35,6 +34,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from smartworker.db_backend import DBConnection, is_postgres_dsn, redact_dsn
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
@@ -313,6 +314,21 @@ CREATE TABLE IF NOT EXISTS security_audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_time ON security_audit_log(timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS vault_meta (
+    meta_key TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS managed_instances (
+    instance_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    default_mock INTEGER NOT NULL DEFAULT 1,
+    mock_scenario TEXT NOT NULL DEFAULT 'default',
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -343,7 +359,7 @@ def _parse_iso(val: str | None) -> datetime | None:
 
 
 class AuthVaultStore:
-    """SQLite store for RBAC users, sessions, encrypted credential vault, CyberArk PAM & audit log."""
+    """SQLite or HA PostgreSQL store for RBAC users, sessions, encrypted vault, CyberArk PAM & managed instances."""
 
     def __init__(
         self,
@@ -352,13 +368,20 @@ class AuthVaultStore:
         max_failed_logins: int = 5,
         lockout_minutes: int = 15,
         session_ttl_hours: int = 12,
+        pg_schema: str = "sw_auth",
+        keyfile_dir: str | Path | None = None,
     ) -> None:
         self.db_path = str(db_path)
+        self.redacted_db_path = redact_dsn(self.db_path)
+        self.is_postgres = is_postgres_dsn(self.db_path)
+        self.pg_schema = pg_schema if self.is_postgres else None
         self.max_failed_logins = max_failed_logins
         self.lockout_minutes = lockout_minutes
         self.session_ttl_hours = session_ttl_hours
 
-        if self.db_path != ":memory:":
+        if self.is_postgres:
+            keyfile = (Path(keyfile_dir) / ".smartworker.key") if keyfile_dir else None
+        elif self.db_path != ":memory:":
             p = Path(self.db_path)
             p.parent.mkdir(parents=True, exist_ok=True)
             keyfile = p.parent / ".smartworker.key"
@@ -366,13 +389,104 @@ class AuthVaultStore:
             keyfile = None
 
         self.crypto = crypto or VaultCrypto.from_env_or_keyfile(keyfile)
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
+        self.conn = DBConnection(self.db_path, pg_schema=self.pg_schema, check_same_thread=False)
+        self.backend = self.conn.backend
         self.conn.executescript(AUTH_SCHEMA_SQL)
+        self._verify_or_init_vault_key_sentinel()
         self.conn.commit()
+
+    def _verify_or_init_vault_key_sentinel(self) -> None:
+        """Verify that every replica sharing a PostgreSQL vault uses the SAME SMARTWORKER_VAULT_KEY."""
+        sentinel_aad = "smartworker-vault-key-check"
+        sentinel_plain = "smartworker-vault-ok-v1"
+        row = self.conn.execute(
+            "SELECT meta_value FROM vault_meta WHERE meta_key = ?",
+            ("key_sentinel",),
+        ).fetchone()
+        if row is None:
+            ct = self.crypto.encrypt_str(sentinel_plain, aad=sentinel_aad)
+            self.conn.execute(
+                """
+                INSERT INTO vault_meta (meta_key, meta_value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(meta_key) DO NOTHING
+                """,
+                ("key_sentinel", ct, _iso(datetime.now(timezone.utc))),
+            )
+            self.conn.commit()
+            return
+        try:
+            decrypted = self.crypto.decrypt_str(row["meta_value"], aad=sentinel_aad)
+            if decrypted != sentinel_plain:
+                raise ValueError("Vault key sentinel mismatch")
+        except Exception as exc:
+            raise ValueError(
+                "SMARTWORKER_VAULT_KEY mismatch! This replica cannot decrypt secrets stored in "
+                f"{self.redacted_db_path}. Ensure all HA replicas share the exact same SMARTWORKER_VAULT_KEY."
+            ) from exc
 
     def close(self) -> None:
         self.conn.close()
+
+    # ---- Shared HA Managed Instances Registry ----
+
+    def upsert_managed_instance(
+        self,
+        instance_id: str,
+        display_name: str,
+        config_dict: dict[str, Any],
+        default_mock: bool = True,
+        mock_scenario: str = "default",
+    ) -> None:
+        """Persist a NetWorker instance registration so newly spun-up HA replicas restore it automatically."""
+        self.conn.execute(
+            """
+            INSERT INTO managed_instances
+                (instance_id, display_name, config_json, default_mock, mock_scenario, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(instance_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                config_json = excluded.config_json,
+                default_mock = excluded.default_mock,
+                mock_scenario = excluded.mock_scenario,
+                updated_at = excluded.updated_at
+            """,
+            (
+                instance_id,
+                display_name or instance_id,
+                json.dumps(config_dict),
+                1 if default_mock else 0,
+                mock_scenario or "default",
+                _iso(datetime.now(timezone.utc)),
+            ),
+        )
+        self.conn.commit()
+
+    def list_managed_instances(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM managed_instances ORDER BY instance_id ASC"
+        ).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                cfg = json.loads(r["config_json"])
+            except Exception:
+                cfg = {}
+            results.append(
+                {
+                    "instance_id": r["instance_id"],
+                    "display_name": r["display_name"],
+                    "config": cfg,
+                    "default_mock": bool(r["default_mock"]),
+                    "mock_scenario": r["mock_scenario"] or "default",
+                    "updated_at": r["updated_at"],
+                }
+            )
+        return results
+
+    def delete_managed_instance(self, instance_id: str) -> None:
+        self.conn.execute("DELETE FROM managed_instances WHERE instance_id = ?", (instance_id,))
+        self.conn.commit()
 
     # ---- Audit Log ----
 
@@ -784,10 +898,20 @@ class AuthVaultStore:
         ct = self.crypto.encrypt_str(secret_value, aad=f"secret:{secret_key}")
         self.conn.execute(
             """
-            INSERT OR REPLACE INTO vault_secrets
+            INSERT INTO vault_secrets
                 (secret_key, category, instance_id, username, ciphertext, version,
                  rotated_at, rotated_by, cyberark_safe, cyberark_object)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(secret_key) DO UPDATE SET
+                category = excluded.category,
+                instance_id = excluded.instance_id,
+                username = excluded.username,
+                ciphertext = excluded.ciphertext,
+                version = excluded.version,
+                rotated_at = excluded.rotated_at,
+                rotated_by = excluded.rotated_by,
+                cyberark_safe = excluded.cyberark_safe,
+                cyberark_object = excluded.cyberark_object
             """,
             (secret_key, category, instance_id, username, ct, version, now_iso, rotated_by, cyberark_safe, cyberark_object),
         )

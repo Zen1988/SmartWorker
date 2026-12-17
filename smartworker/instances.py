@@ -35,6 +35,7 @@ from smartworker.config import (
     load_config,
 )
 from smartworker.db import StateStore
+from smartworker.db_backend import is_postgres_dsn, redact_dsn, sanitize_pg_schema
 from smartworker.orchestrator import SmartWorkerOrchestrator
 from smartworker.reporting import render_text_report
 from smartworker.self_health import SelfMetricsRegistry, quarantine_and_reinit_sqlite
@@ -86,6 +87,15 @@ class InstanceContext:
         self.poll_count: int = 0
         self.last_poll_status: str = "never"
 
+    @property
+    def pg_schema(self) -> str | None:
+        return sanitize_pg_schema(self.instance_id) if is_postgres_dsn(self.base_config.db_path) else None
+
+    def _open_store(self, db_path: str | Path | None = None) -> StateStore:
+        target = str(db_path or self.base_config.db_path)
+        schema = sanitize_pg_schema(self.instance_id) if is_postgres_dsn(target) else None
+        return StateStore(target, pg_schema=schema)
+
     def _bootstrap_resync_unlocked(self, use_mock: bool | None = None) -> tuple[bool, str]:
         """Read-only bootstrap pull from this instance's NetWorker & Data Domains after DB reinit."""
         mock_flag = self.default_mock if use_mock is None else use_mock
@@ -101,7 +111,7 @@ class InstanceContext:
         saveset_since = now_dt - timedelta(days=max(45, cfg.growth.lookback_fulls * 8))
         full_savesets = nw.list_recent_full_savesets(since=saveset_since)
 
-        store = StateStore(cfg.db_path)
+        store = self._open_store(cfg.db_path)
         try:
             store.start_run(run_id, now_dt, mode="bootstrap_resync", active_jobs=0)
             store.record_dd_snapshots(run_id, now_dt, dd_statuses)
@@ -135,12 +145,12 @@ class InstanceContext:
             )
             if result.sqlite_ok:
                 try:
-                    store = StateStore(self.base_config.db_path)
+                    store = self._open_store()
                     try:
                         self.metrics.update_store_gauges(store)
                     finally:
                         store.close()
-                except sqlite3.DatabaseError:
+                except Exception:
                     pass
             data = result.to_dict()
             data["instance_id"] = self.instance_id
@@ -149,7 +159,9 @@ class InstanceContext:
     def force_reinit_db_and_resync(self) -> dict[str, Any]:
         with self._lock:
             now_dt = datetime.now(timezone.utc)
-            quarantined, reinit_msg = quarantine_and_reinit_sqlite(self.base_config.db_path, now=now_dt)
+            quarantined, reinit_msg = quarantine_and_reinit_sqlite(
+                self.base_config.db_path, now=now_dt, pg_schema=self.instance_id
+            )
             self.metrics.db_recoveries_total += 1
             self.metrics.recovery_history.append(
                 {
@@ -175,6 +187,8 @@ class InstanceContext:
             raise PermissionError(
                 f"Instance '{self.instance_id}' is in live mode; simulated DB corruption is only allowed in mock mode."
             )
+        if is_postgres_dsn(self.base_config.db_path):
+            raise ValueError("Cannot simulate SQLite file corruption when backed by a PostgreSQL cluster.")
         if self.base_config.db_path == ":memory:":
             raise ValueError("Cannot simulate file corruption on an :memory: SQLite database.")
         with self._lock:
@@ -235,7 +249,7 @@ class InstanceContext:
                 nw, dd_adapters = build_adapters(
                     cfg, mock=use_mock, mock_env=self.mock_env if use_mock else None
                 )
-                store = StateStore(cfg.db_path)
+                store = self._open_store(cfg.db_path)
                 try:
                     orch = SmartWorkerOrchestrator(cfg=cfg, store=store, nw=nw, dd_adapters=dd_adapters)
                     report = orch.run(apply=apply, force=force)
@@ -374,7 +388,7 @@ class InstanceContext:
             else:
                 raise ValueError(f"Unsupported orchestration action '{action}' (expected 'all', 'merge', or 'gap')")
 
-            store = StateStore(cfg.db_path)
+            store = self._open_store(cfg.db_path)
             try:
                 store.record_schedule_changes(now_dt, changes)
             finally:
@@ -446,7 +460,7 @@ class InstanceContext:
             )
 
             if apply:
-                store = StateStore(cfg.db_path)
+                store = self._open_store(cfg.db_path)
                 try:
                     store.record_schedule_changes(now_dt, [change])
                 finally:
@@ -541,7 +555,7 @@ class InstanceContext:
             nw, dd_adapters = build_adapters(
                 cfg, mock=use_mock, mock_env=self.mock_env if use_mock else None
             )
-            store = StateStore(cfg.db_path)
+            store = self._open_store(cfg.db_path)
             try:
                 orch = SmartWorkerOrchestrator(cfg=cfg, store=store, nw=nw, dd_adapters=dd_adapters)
                 report = orch.run(apply=False, force=True, now=now_dt)
@@ -814,16 +828,17 @@ class InstanceContext:
     def get_state_snapshot(self, limit: int = 20) -> dict[str, Any]:
         with self._lock:
             try:
-                store = StateStore(self.base_config.db_path)
+                store = self._open_store()
             except sqlite3.DatabaseError:
                 self.perform_self_check()
-                store = StateStore(self.base_config.db_path)
+                store = self._open_store()
             try:
                 self.metrics.update_store_gauges(store)
                 return {
                     "instance_id": self.instance_id,
                     "instance_name": self.display_name,
-                    "db_path": self.base_config.db_path,
+                    "db_backend": store.backend,
+                    "db_path": redact_dsn(self.base_config.db_path),
                     "recent_runs": store.list_recent_runs(limit=limit),
                     "workflows": store.list_workflow_states(),
                     "pending_reclaims": store.list_pending_reclaims(status="pending"),
@@ -839,7 +854,7 @@ class InstanceContext:
 
     def get_run_by_id(self, run_id: str) -> dict[str, Any] | None:
         with self._lock:
-            store = StateStore(self.base_config.db_path)
+            store = self._open_store()
             try:
                 return store.get_run_report(run_id)
             finally:
@@ -852,7 +867,9 @@ class InstanceContext:
             "display_name": self.display_name,
             "version": __version__,
             "config_path": self.config_path,
-            "db_path": cfg.db_path,
+            "db_backend": "postgresql" if is_postgres_dsn(cfg.db_path) else "sqlite",
+            "db_path": redact_dsn(cfg.db_path),
+            "pg_schema": self.pg_schema,
             "default_mock": self.default_mock,
             "mock_scenario": self.mock_env.scenario if self.default_mock else None,
             "require_quiet_window": cfg.require_quiet_window,
@@ -895,7 +912,9 @@ class InstanceContext:
         return {
             "instance_id": self.instance_id,
             "display_name": self.display_name,
-            "db_path": self.base_config.db_path,
+            "db_backend": "postgresql" if is_postgres_dsn(self.base_config.db_path) else "sqlite",
+            "db_path": redact_dsn(self.base_config.db_path),
+            "pg_schema": self.pg_schema,
             "default_mock": self.default_mock,
             "mock_scenario": self.mock_env.scenario if self.default_mock else None,
             "networker_host": self.base_config.networker.host,
@@ -947,21 +966,112 @@ class InstanceManager:
         data_dir: str | Path = ".",
         self_check_interval_sec: float = 60.0,
         max_run_duration_sec: float = 900.0,
+        db_url: str | None = None,
+        auth_store: Any | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.self_check_interval_sec = self_check_interval_sec
         self.max_run_duration_sec = max_run_duration_sec
+        self.db_url = db_url if (db_url and is_postgres_dsn(db_url)) else None
+        self.auth_store = auth_store
         self._lock = threading.RLock()
         self._instances: dict[str, InstanceContext] = {}
         self.default_instance_id: str = ""
         self._stop_event = threading.Event()
         self._monitor_thread: threading.Thread | None = None
 
-    def register(self, ctx: InstanceContext, make_default: bool = False) -> InstanceContext:
+    def _persist_instance_to_shared_store(self, ctx: InstanceContext) -> None:
+        if self.auth_store is None:
+            return
+        try:
+            cfg = ctx.base_config
+            payload = {
+                "networker_host": cfg.networker.host,
+                "networker_backend": cfg.networker.backend,
+                "data_domains": [
+                    {
+                        "name": d.name,
+                        "host": d.host,
+                        "backend": d.backend,
+                        "default_pool": d.default_pool,
+                    }
+                    for d in cfg.data_domains
+                ],
+                "source_high_water_pct": cfg.steering.source_high_water_pct,
+                "target_eligible_max_pct": cfg.steering.target_eligible_max_pct,
+                "target_max_after_move_pct": cfg.steering.target_max_after_move_pct,
+            }
+            self.auth_store.upsert_managed_instance(
+                instance_id=ctx.instance_id,
+                display_name=ctx.display_name,
+                config_dict=payload,
+                default_mock=ctx.default_mock,
+                mock_scenario=ctx.mock_env.scenario if ctx.default_mock else "default",
+            )
+        except Exception as exc:
+            log.warning("Could not persist instance '%s' to shared DB registry: %s", ctx.instance_id, exc)
+
+    def restore_persisted_instances(self) -> int:
+        """Restore previously registered NetWorker instances from shared DB (enables stateless HA replicas)."""
+        if self.auth_store is None:
+            return 0
+        try:
+            rows = self.auth_store.list_managed_instances()
+        except Exception as exc:
+            log.warning("Failed to read persisted instances from shared DB: %s", exc)
+            return 0
+        restored = 0
+        for row in rows:
+            iid = row["instance_id"]
+            if iid in self._instances:
+                continue
+            cfg_meta = row.get("config") or {}
+            resolved_db = self.db_url or str(self.data_dir / "instances" / iid / "smartworker.db")
+            is_mock = bool(row.get("default_mock", True))
+            cfg = SmartWorkerConfig(
+                db_path=resolved_db,
+                networker=NetWorkerConfig(
+                    backend="mock" if is_mock else cfg_meta.get("networker_backend", "auto"),
+                    host=cfg_meta.get("networker_host", "localhost"),
+                ),
+            )
+            if "source_high_water_pct" in cfg_meta:
+                cfg.steering.source_high_water_pct = float(cfg_meta["source_high_water_pct"])
+            if "target_eligible_max_pct" in cfg_meta:
+                cfg.steering.target_eligible_max_pct = float(cfg_meta["target_eligible_max_pct"])
+            if "target_max_after_move_pct" in cfg_meta:
+                cfg.steering.target_max_after_move_pct = float(cfg_meta["target_max_after_move_pct"])
+            for dd in cfg_meta.get("data_domains") or []:
+                node = DataDomainNodeConfig(
+                    name=dd["name"],
+                    host=dd.get("host", f"{dd['name']}.corp.local"),
+                    backend=dd.get("backend", "auto"),
+                    default_pool=dd.get("default_pool", ""),
+                )
+                cfg.data_domains.append(node)
+                if node.default_pool:
+                    cfg.steering.pool_map_by_dd[node.name] = node.default_pool
+            ctx = InstanceContext(
+                instance_id=iid,
+                display_name=row.get("display_name") or iid,
+                base_config=cfg,
+                default_mock=is_mock,
+                mock_scenario=row.get("mock_scenario", "default"),
+                max_run_duration_sec=self.max_run_duration_sec,
+            )
+            self.register(ctx, persist=False)
+            restored += 1
+        return restored
+
+    def register(
+        self, ctx: InstanceContext, make_default: bool = False, persist: bool = True
+    ) -> InstanceContext:
         with self._lock:
             self._instances[ctx.instance_id] = ctx
             if make_default or not self.default_instance_id:
                 self.default_instance_id = ctx.instance_id
+            if persist and self.db_url:
+                self._persist_instance_to_shared_store(ctx)
             return ctx
 
     def get(self, instance_id: str | None = None) -> InstanceContext:
@@ -984,6 +1094,11 @@ class InstanceManager:
             del self._instances[instance_id]
             if self.default_instance_id == instance_id:
                 self.default_instance_id = next(iter(self._instances))
+            if self.auth_store is not None:
+                try:
+                    self.auth_store.delete_managed_instance(instance_id)
+                except Exception:
+                    pass
 
     def create_instance(
         self,
@@ -1004,7 +1119,7 @@ class InstanceManager:
             if iid in self._instances:
                 raise ValueError(f"Instance '{iid}' already exists.")
 
-            resolved_db = db_path or str(self.data_dir / "instances" / iid / "smartworker.db")
+            resolved_db = db_path or self.db_url or str(self.data_dir / "instances" / iid / "smartworker.db")
             cfg = SmartWorkerConfig(
                 db_path=resolved_db,
                 networker=NetWorkerConfig(
@@ -1035,7 +1150,8 @@ class InstanceManager:
                 mock_scenario=mock_scenario,
                 max_run_duration_sec=self.max_run_duration_sec,
             )
-            self.register(ctx)
+            self.register(ctx, persist=True)
+            self._persist_instance_to_shared_store(ctx)
             ctx.perform_self_check()
             self._persist_dynamic_registry()
             return ctx
@@ -1049,9 +1165,9 @@ class InstanceManager:
         for toml_file in sorted(d.glob("*.toml")):
             iid = validate_instance_id(toml_file.stem)
             cfg = load_config(toml_file)
-            # Ensure isolated DB path per instance if config used default relative filename
+            # Use shared PostgreSQL cluster if SMARTWORKER_DB_URL is set and TOML left default db_path
             if cfg.db_path == "smartworker.db":
-                cfg.db_path = str(self.data_dir / "instances" / iid / "smartworker.db")
+                cfg.db_path = self.db_url or str(self.data_dir / "instances" / iid / "smartworker.db")
             use_mock = cfg.networker.backend.lower() == "mock"
             ctx = InstanceContext(
                 instance_id=iid,
@@ -1066,7 +1182,7 @@ class InstanceManager:
         return count
 
     def _registry_file(self) -> Path | None:
-        if str(self.data_dir) == ":memory:":
+        if str(self.data_dir) == ":memory:" or self.db_url:
             return None
         return self.data_dir / "instances_registry.json"
 
@@ -1080,7 +1196,7 @@ class InstanceManager:
                 {
                     "instance_id": c.instance_id,
                     "display_name": c.display_name,
-                    "db_path": c.base_config.db_path,
+                    "db_path": redact_dsn(c.base_config.db_path),
                     "default_mock": c.default_mock,
                     "mock_scenario": c.mock_env.scenario if c.default_mock else "default",
                     "networker_host": c.base_config.networker.host,
@@ -1092,6 +1208,18 @@ class InstanceManager:
             reg_path.write_text(json.dumps({"instances": entries}, indent=2), encoding="utf-8")
         except OSError as exc:
             log.warning("Could not persist instances_registry.json: %s", exc)
+
+    def _poll_with_distributed_lock(self, ctx: InstanceContext) -> None:
+        """Execute a background poll guarded by a PostgreSQL advisory lock when running multi-replica HA."""
+        if self.auth_store is not None and getattr(self.auth_store, "is_postgres", False):
+            lock_name = f"sw_poll:{ctx.instance_id}"
+            with self.auth_store.conn.advisory_lock(lock_name) as acquired:
+                if not acquired:
+                    log.debug("[%s] Skipping poll — another SmartWorker replica holds advisory lock", ctx.instance_id)
+                    return
+                ctx.poll_monitoring_once()
+        else:
+            ctx.poll_monitoring_once()
 
     def start_background_monitor(self) -> None:
         for ctx in self.list_instances():
@@ -1106,7 +1234,7 @@ class InstanceManager:
                 mcfg = ctx.base_config.monitoring
                 if mcfg.enabled and mcfg.login_on_startup and ctx.poll_count == 0:
                     try:
-                        ctx.poll_monitoring_once()
+                        self._poll_with_distributed_lock(ctx)
                     except Exception as exc:
                         log.error("[%s] Startup login & monitoring poll error: %s", ctx.instance_id, exc)
 
@@ -1122,7 +1250,7 @@ class InstanceManager:
                         interval_sec = max(60.0, float(mcfg.poll_interval_minutes) * 60.0)
                         if ctx.last_poll_monotonic == 0.0 or (now_mono - ctx.last_poll_monotonic) >= interval_sec:
                             try:
-                                ctx.poll_monitoring_once()
+                                self._poll_with_distributed_lock(ctx)
                             except Exception as exc:
                                 log.error("[%s] Periodic monitoring poll error: %s", ctx.instance_id, exc)
 
@@ -1220,10 +1348,11 @@ class InstanceManager:
         return code, {
             "status": overall,
             "version": __version__,
+            "db_backend": "postgresql" if is_postgres_dsn(default_ctx.base_config.db_path) else "sqlite",
             "default_instance": default_ctx.instance_id,
             "instance_count": len(per_instance),
             # Backwards-compatible top-level keys mirrored from default instance
-            "db_path": default_ctx.base_config.db_path,
+            "db_path": redact_dsn(default_ctx.base_config.db_path),
             "default_mock": default_ctx.default_mock,
             "config_loaded": bool(default_ctx.config_path),
             "sqlite_ok": all(v["sqlite_ok"] for v in per_instance.values()),

@@ -1,12 +1,13 @@
-"""SQLite persistent state store for SmartWorker."""
+"""Persistent state store for SmartWorker (SQLite or HA PostgreSQL cluster)."""
 
 from __future__ import annotations
 
 import json
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from smartworker.db_backend import DBConnection, is_postgres_dsn, redact_dsn
 
 from smartworker.models import (
     CleanupDecision,
@@ -336,19 +337,17 @@ def _parse_iso(val: str | None) -> datetime | None:
 
 
 class StateStore:
-    """SQLite-backed state & audit store for SmartWorker."""
+    """SQLite or PostgreSQL-backed state & audit store for SmartWorker."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, pg_schema: str | None = None) -> None:
         self.db_path = str(db_path)
-        if self.db_path != ":memory:":
-            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.row_factory = sqlite3.Row
+        self.redacted_db_path = redact_dsn(self.db_path)
+        self.pg_schema = pg_schema if is_postgres_dsn(self.db_path) else None
+        self.conn = DBConnection(self.db_path, pg_schema=self.pg_schema)
+        self.backend = self.conn.backend
         self.conn.executescript(SCHEMA_SQL)
         # Safe additive migration for existing DBs
-        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(runs)").fetchall()}
-        if "report_json" not in cols:
-            self.conn.execute("ALTER TABLE runs ADD COLUMN report_json TEXT")
+        self.conn.ensure_column_exists("runs", "report_json", "TEXT")
         self.conn.commit()
 
     def close(self) -> None:
@@ -696,11 +695,26 @@ class StateStore:
     def upsert_savesets(self, savesets: list[SavesetRecord]) -> None:
         self.conn.executemany(
             """
-            INSERT OR REPLACE INTO saveset_history
+            INSERT INTO saveset_history
                 (ssid, object_key, client, saveset_name, saveset_type, level, completed_at,
                  logical_gib, post_comp_gib, policy_name, workflow_name, target_dd, vm_name,
                  cbt_enabled, vmdk_sizes_json)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ssid) DO UPDATE SET
+                object_key = excluded.object_key,
+                client = excluded.client,
+                saveset_name = excluded.saveset_name,
+                saveset_type = excluded.saveset_type,
+                level = excluded.level,
+                completed_at = excluded.completed_at,
+                logical_gib = excluded.logical_gib,
+                post_comp_gib = excluded.post_comp_gib,
+                policy_name = excluded.policy_name,
+                workflow_name = excluded.workflow_name,
+                target_dd = excluded.target_dd,
+                vm_name = excluded.vm_name,
+                cbt_enabled = excluded.cbt_enabled,
+                vmdk_sizes_json = excluded.vmdk_sizes_json
             """,
             [
                 (
@@ -741,7 +755,7 @@ class StateStore:
         row = self.conn.execute("SELECT COUNT(*) AS cnt FROM saveset_history").fetchone()
         return bool(row and row["cnt"] > 0)
 
-    def _row_to_saveset(self, row: sqlite3.Row) -> SavesetRecord:
+    def _row_to_saveset(self, row: Any) -> SavesetRecord:
         return SavesetRecord(
             ssid=row["ssid"],
             client=row["client"],

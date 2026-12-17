@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 from smartworker import __version__
 from smartworker.cli_wrapper import list_cli_commands_for_role
 from smartworker.config import SmartWorkerConfig, load_config
+from smartworker.db_backend import is_postgres_dsn, redact_dsn
 from smartworker.instances import InstanceContext, InstanceManager
 from smartworker.security import (
     ROLE_PERMISSIONS,
@@ -306,8 +307,9 @@ def create_app(
     auth_enabled: bool | None = None,
     auth_db_path: str | None = None,
     cyberark_cpm_token: str | None = None,
+    db_url: str | None = None,
 ) -> FastAPI:
-    """Factory creating the multi-tenant FastAPI application."""
+    """Factory creating the multi-tenant FastAPI application (SQLite or HA PostgreSQL cluster)."""
     env_cfg = config_path if config_path is not None else os.environ.get("SMARTWORKER_CONFIG") or None
     if env_cfg and not Path(env_cfg).exists():
         env_cfg = None
@@ -316,12 +318,28 @@ def create_app(
         if instances_dir is not None
         else os.environ.get("SMARTWORKER_INSTANCES_DIR") or None
     )
-    env_db = db_path if db_path is not None else os.environ.get("SMARTWORKER_DB") or None
+    resolved_db_url = (
+        db_url
+        if db_url is not None
+        else (os.environ.get("SMARTWORKER_DB_URL") or None)
+    )
+    env_db = (
+        db_path
+        if db_path is not None
+        else (resolved_db_url or os.environ.get("SMARTWORKER_DB") or None)
+    )
+    if env_db and is_postgres_dsn(env_db) and not resolved_db_url:
+        resolved_db_url = env_db
+
     env_data_dir = (
         data_dir
         if data_dir is not None
         else os.environ.get("SMARTWORKER_DATA_DIR")
-        or (str(Path(env_db).parent) if env_db and env_db != ":memory:" else "/tmp/smartworker_data")
+        or (
+            str(Path(env_db).parent)
+            if (env_db and env_db != ":memory:" and not is_postgres_dsn(env_db))
+            else "/tmp/smartworker_data"
+        )
     )
 
     if default_mock is None:
@@ -340,7 +358,9 @@ def create_app(
 
     resolved_auth_db = (
         auth_db_path
+        or os.environ.get("SMARTWORKER_AUTH_DB_URL")
         or os.environ.get("SMARTWORKER_AUTH_DB")
+        or (resolved_db_url if (resolved_db_url and is_postgres_dsn(resolved_db_url)) else None)
         or (str(Path(env_data_dir) / "auth_vault.db") if env_data_dir != ":memory:" else ":memory:")
     )
     resolved_cyberark_token = (
@@ -349,7 +369,10 @@ def create_app(
         else os.environ.get("SMARTWORKER_CYBERARK_TOKEN", "")
     )
 
-    auth_store = AuthVaultStore(resolved_auth_db)
+    auth_store = AuthVaultStore(
+        resolved_auth_db,
+        keyfile_dir=env_data_dir if env_data_dir != ":memory:" else None,
+    )
     auth_store.ensure_bootstrap_admin(
         username="admin",
         initial_password=os.environ.get("SMARTWORKER_ADMIN_PASSWORD") or None,
@@ -359,6 +382,8 @@ def create_app(
         data_dir=env_data_dir,
         self_check_interval_sec=self_check_interval_sec,
         max_run_duration_sec=max_run_duration_sec,
+        db_url=resolved_db_url,
+        auth_store=auth_store,
     )
 
     # 1. Load directory of per-instance TOML files if provided (`SMARTWORKER_INSTANCES_DIR`)
@@ -366,12 +391,16 @@ def create_app(
     if env_instances_dir:
         loaded_from_dir = manager.load_instances_dir(env_instances_dir)
 
+    # 1b. Restore any previously registered NetWorker instances from shared PostgreSQL/DB registry
+    #     so patched or newly scaled-out SmartWorker replicas recover all tenants automatically!
+    restored_from_db = manager.restore_persisted_instances() if (resolved_db_url and is_postgres_dsn(resolved_db_url)) else 0
+
     # 2. Otherwise initialize either multi-mock demo fleet or single primary instance
-    if loaded_from_dir == 0:
+    if loaded_from_dir == 0 and restored_from_db == 0:
         if multi_mock and default_mock and not env_cfg:
-            # Boot 2 isolated mock NetWorker instances (each with its own SQLite DB!)
+            # Boot 2 isolated mock NetWorker instances (each with its own SQLite DB or PG schema!)
             base1 = SmartWorkerConfig(
-                db_path=str(Path(env_data_dir) / "instances" / "nw-prod-1" / "smartworker.db")
+                db_path=resolved_db_url or str(Path(env_data_dir) / "instances" / "nw-prod-1" / "smartworker.db")
             )
             base1.networker.host = "nw-prod-dc1.corp.local"
             manager.register(
@@ -387,7 +416,7 @@ def create_app(
             )
 
             base2 = SmartWorkerConfig(
-                db_path=str(Path(env_data_dir) / "instances" / "nw-prod-2" / "smartworker.db")
+                db_path=resolved_db_url or str(Path(env_data_dir) / "instances" / "nw-prod-2" / "smartworker.db")
             )
             base2.networker.host = "nw-prod-dc2.corp.local"
             manager.register(
@@ -690,11 +719,13 @@ def create_app(
     @app.get("/api/v1/admin/vault/secrets", tags=["Admin & Vault"])
     def admin_list_vault_secrets(request: Request) -> dict[str, Any]:
         _require_perm(request, "vault:manage")
+        breakglass_target = "$SMARTWORKER_DB_URL" if auth_store.is_postgres else auth_store.redacted_db_path
         return {
             "encryption_algorithm": auth_store.crypto.algorithm,
-            "auth_db_path": auth_store.db_path,
+            "db_backend": auth_store.backend,
+            "auth_db_path": auth_store.redacted_db_path,
             "secrets": auth_store.list_vault_secrets_metadata(),
-            "breakglass_command": f"python3 -m smartworker reset-admin-password --auth-db {auth_store.db_path} --username admin",
+            "breakglass_command": f"python3 -m smartworker reset-admin-password --auth-db {breakglass_target} --username admin",
         }
 
     @app.post("/api/v1/admin/vault/secrets", tags=["Admin & Vault"], status_code=201)

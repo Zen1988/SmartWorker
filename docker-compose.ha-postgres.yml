@@ -1,0 +1,80 @@
+# High-Availability Stateless SmartWorker + PostgreSQL Stack
+# Works with both `podman compose -f docker-compose.ha-postgres.yml up -d` and `docker compose`.
+#
+# Architecture:
+#   - 2 stateless SmartWorker replicas (`smartworker-1` on :8081, `smartworker-2` on :8082)
+#   - Both share one PostgreSQL database (or replace `postgres` with your external HA Patroni /
+#     CloudNativePG / streaming-replication cluster using multi-host libpq failover URL:
+#     postgresql://smartworker:pass@pg1:5432,pg2:5432,pg3:5432/smartworker?target_session_attrs=read-write)
+#   - Shared RBAC users, active sessions, AES-256-GCM vault secrets, audit log & managed instances
+#     live in PostgreSQL schema `sw_auth`; each NetWorker instance gets its own isolated PG schema
+#     (`sw_nw_prod_1`, `sw_nw_prod_2`, ...).
+#   - PostgreSQL advisory locks prevent duplicate monitoring polls / emails across replicas.
+#   - Rolling patch workflow: rebuild image -> restart `smartworker-1` -> verify `/healthz` ->
+#     restart `smartworker-2`. Zero data loss, zero re-onboarding, zero user logouts!
+
+services:
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    container_name: smartworker-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: smartworker
+      POSTGRES_USER: smartworker
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-ChangeMe_PgStrong1!}"
+    volumes:
+      - smartworker_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U smartworker -d smartworker"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  smartworker-1:
+    build: .
+    image: smartworker:latest
+    container_name: smartworker-1
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8081:8080"
+    environment:
+      # Point to your HA PostgreSQL cluster (supports comma-separated multi-host failover!)
+      SMARTWORKER_DB_URL: "postgresql://smartworker:${POSTGRES_PASSWORD:-ChangeMe_PgStrong1!}@postgres:5432/smartworker?target_session_attrs=read-write"
+      # CRITICAL: All SmartWorker replicas MUST share the exact same SMARTWORKER_VAULT_KEY
+      # so every replica can decrypt vaulted NetWorker/DD/SMTP credentials in PostgreSQL.
+      SMARTWORKER_VAULT_KEY: "${SMARTWORKER_VAULT_KEY:-ReplaceWithYour32ByteSharedVaultMasterKey!}"
+      SMARTWORKER_AUTH_ENABLED: "true"
+      SMARTWORKER_ADMIN_PASSWORD: "${SMARTWORKER_ADMIN_PASSWORD:-ChangeMe_Admin1!}"
+      SMARTWORKER_CYBERARK_TOKEN: "${SMARTWORKER_CYBERARK_TOKEN:-ChangeMe_CyberArkToken}"
+      SMARTWORKER_MOCK: "${SMARTWORKER_MOCK:-true}"
+      SMARTWORKER_MULTI_MOCK: "${SMARTWORKER_MULTI_MOCK:-true}"
+    # Uncomment for live NetWorker mode:
+    # volumes:
+    #   - ./instances:/config/instances:ro,Z
+
+  smartworker-2:
+    image: smartworker:latest
+    container_name: smartworker-2
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8082:8080"
+    environment:
+      SMARTWORKER_DB_URL: "postgresql://smartworker:${POSTGRES_PASSWORD:-ChangeMe_PgStrong1!}@postgres:5432/smartworker?target_session_attrs=read-write"
+      SMARTWORKER_VAULT_KEY: "${SMARTWORKER_VAULT_KEY:-ReplaceWithYour32ByteSharedVaultMasterKey!}"
+      SMARTWORKER_AUTH_ENABLED: "true"
+      SMARTWORKER_ADMIN_PASSWORD: "${SMARTWORKER_ADMIN_PASSWORD:-ChangeMe_Admin1!}"
+      SMARTWORKER_CYBERARK_TOKEN: "${SMARTWORKER_CYBERARK_TOKEN:-ChangeMe_CyberArkToken}"
+      SMARTWORKER_MOCK: "${SMARTWORKER_MOCK:-true}"
+      SMARTWORKER_MULTI_MOCK: "${SMARTWORKER_MULTI_MOCK:-true}"
+    # Uncomment for live NetWorker mode:
+    # volumes:
+    #   - ./instances:/config/instances:ro,Z
+
+volumes:
+  smartworker_pgdata:
