@@ -25,6 +25,7 @@ class DataDomainStatus:
     cloud_used_gib: float = 0.0
     cloud_unit_name: str | None = None
     data_movement_running: bool = False
+    mtrees: list[MTreeTelemetry] = field(default_factory=list)
 
     @property
     def avail_gib(self) -> float:
@@ -41,6 +42,47 @@ class DataDomainStatus:
         if not self.cloud_tier_enabled or self.cloud_total_gib <= 0:
             return 0.0
         return (self.cloud_used_gib / self.cloud_total_gib) * 100.0
+
+
+@dataclass(slots=True)
+class MTreeTelemetry:
+    """Live per-MTree compression and Retention Lock (immutability) telemetry from Data Domain."""
+
+    dd_name: str
+    mtree_path: str
+    pre_comp_gib: float = 0.0
+    post_comp_gib: float = 0.0
+    global_comp_factor: float | None = None
+    local_comp_factor: float | None = None
+    total_comp_ratio: float | None = None
+    compression_enabled: bool = True
+    retention_lock_enabled: bool = False
+    retention_lock_mode: str = "disabled"  # disabled | governance | compliance
+    min_retention_days: float | None = None
+    max_retention_days: float | None = None
+    dd_default_retention_days: float | None = None
+    automatic_retention_lock: bool = False
+    locked_files_count: int = 0
+    locked_gib: float = 0.0
+    expired_locked_files_count: int = 0
+    expired_unreclaimed_gib: float = 0.0
+    earliest_unlock_at: datetime | None = None
+    stale_snapshots: list[str] = field(default_factory=list)
+    replication_lag_hours: float | None = None
+    orphaned_files_count: int = 0
+    orphaned_gib: float = 0.0
+    dd_clean_enabled: bool = True
+    dd_last_clean_at: datetime | None = None
+
+    @property
+    def effective_comp_ratio(self) -> float | None:
+        if self.total_comp_ratio is not None and self.total_comp_ratio > 0:
+            return self.total_comp_ratio
+        if self.pre_comp_gib > 0 and self.post_comp_gib > 0:
+            return self.pre_comp_gib / self.post_comp_gib
+        if self.global_comp_factor is not None and self.local_comp_factor is not None:
+            return self.global_comp_factor * self.local_comp_factor
+        return None
 
 
 @dataclass(slots=True)
@@ -61,6 +103,7 @@ class WorkflowTree:
     steering_locked: bool = False
     is_running: bool = False
     mtree_name: str | None = None
+    immutability_enabled: bool = False
 
     @property
     def tree_id(self) -> str:
@@ -235,6 +278,9 @@ class StaleSaveset:
     logical_gib: float
     estimated_post_comp_gib: float
     retention_expires_at: datetime | None = None
+    mtree_name: str | None = None
+    retention_lock_expires_at: datetime | None = None
+    dependent_child_ssids: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -605,6 +651,82 @@ class DataDomainProjection:
 
 
 @dataclass(slots=True)
+class CompressionAnomaly:
+    """Detected compression/dedup inconsistency (e.g., 1x compression when peers achieve 30x)."""
+
+    anomaly_id: str
+    scope: str  # mtree | saveset
+    dd_name: str
+    mtree_path: str
+    client: str = ""
+    saveset_name: str = ""
+    policy_name: str = ""
+    workflow_name: str = ""
+    actual_comp_ratio: float = 1.0
+    global_comp_factor: float | None = None
+    local_comp_factor: float | None = None
+    peer_median_comp_ratio: float = 0.0
+    peer_count: int = 0
+    ratio_vs_peer_pct: float = 0.0
+    pre_comp_gib: float = 0.0
+    post_comp_gib: float = 0.0
+    wasted_post_comp_gib: float = 0.0
+    immutability_enabled: bool = False
+    retention_lock_mode: str = "disabled"
+    issue_code: str = "COMPRESSION_NOT_HAPPENING_1X"  # COMPRESSION_NOT_HAPPENING_1X | PEER_COMPRESSION_INCONSISTENT | IMMUTABLE_UNCOMPRESSED_BLOAT
+    severity: str = "WARNING"  # CRITICAL | WARNING
+    summary: str = ""
+    probable_causes: list[str] = field(default_factory=list)
+    recommended_actions: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ImmutabilityFinding:
+    """Detected DD MTree Retention Lock (Immutability) policy mismatch or stalled MTree cleanup."""
+
+    finding_id: str
+    dd_name: str
+    mtree_path: str
+    policy_name: str
+    workflow_name: str
+    pool_name: str
+    category: str  # POLICY_MISMATCH | MATCH_CLEANUP_STALLED
+    issue_code: str
+    severity: str  # CRITICAL | WARNING
+    retention_lock_mode: str  # disabled | governance | compliance
+    nw_retention_days: int
+    mtree_min_days: float | None = None
+    mtree_max_days: float | None = None
+    dd_default_retention_days: float | None = None
+    policies_match: bool = False
+    reclaimable_or_blocked_gib: float = 0.0
+    earliest_unlock_at: datetime | None = None
+    can_auto_resolve: bool = True
+    resolution_action: str = ""
+    alternative_actions: list[str] = field(default_factory=list)
+    summary: str = ""
+    root_cause: str = ""
+    resolution_steps: list[str] = field(default_factory=list)
+    exact_commands: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ImmutabilityResolutionResult:
+    """Audit record for resolving an immutability policy mismatch or stalled MTree cleanup."""
+
+    resolution_id: str
+    finding_id: str
+    action: str
+    dd_name: str
+    mtree_path: str
+    executed: bool
+    ok: bool
+    summary: str
+    actions_taken: list[str] = field(default_factory=list)
+    estimated_reclaim_gib: float = 0.0
+
+
+@dataclass(slots=True)
 class RunReport:
     """Complete deterministic output of a SmartWorker run (dry-run or apply)."""
 
@@ -634,6 +756,8 @@ class RunReport:
     schedule_gaps: list[ScheduleGap] = field(default_factory=list)
     backup_verifications: list[BackupVerificationResult] = field(default_factory=list)
     policy_trends: list[PolicyTrendSummary] = field(default_factory=list)
+    compression_anomalies: list[CompressionAnomaly] = field(default_factory=list)
+    immutability_findings: list[ImmutabilityFinding] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize run report to JSON-compatible dictionary."""

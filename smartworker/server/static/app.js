@@ -298,9 +298,13 @@
     const verifs = r.backup_verifications || [];
     const verifCrit = verifs.filter((v) => v.verdict === "CONFIRMED_ISSUE").length;
     const verifWarn = verifs.filter((v) => v.severity === "WARNING").length;
+    const compAnomalies = r.compression_anomalies || [];
+    const immFindings = r.immutability_findings || [];
 
     $("run-kpis").innerHTML = `
       ${incidents ? `<span class="kpi-inline"><span class="badge badge-danger">Incidents ${incidents}</span></span>` : ""}
+      ${compAnomalies.length ? `<span class="kpi-inline"><span class="badge badge-danger">Comp Inconsistent ${compAnomalies.length}</span></span>` : ""}
+      ${immFindings.length ? `<span class="kpi-inline"><span class="badge badge-warn">Immutability / MTree ${immFindings.length}</span></span>` : ""}
       ${verifCrit ? `<span class="kpi-inline"><span class="badge badge-danger">Confirmed Backup Issue ${verifCrit}</span></span>` : ""}
       ${verifWarn ? `<span class="kpi-inline"><span class="badge badge-warn">File Verify Warn ${verifWarn}</span></span>` : ""}
       ${schedConflicts ? `<span class="kpi-inline"><span class="badge badge-warn">Sched Conflicts ${schedConflicts}</span></span>` : ""}
@@ -322,6 +326,7 @@
     $("count-retry").textContent = String((r.retry_decisions || []).length);
     $("count-growth").textContent = String(anomalies);
     $("count-schedules").textContent = String(schedConflicts + schedGaps);
+    $("count-immutability").textContent = String(compAnomalies.length + immFindings.length);
 
     renderIncidents(r);
     renderDdGrid(r);
@@ -331,6 +336,7 @@
     renderRetryTab(r);
     renderGrowthTab(r);
     renderSchedulesTab(r);
+    renderImmutabilityTab(compAnomalies, immFindings);
     renderVerificationSection(verifs);
     renderPolicyTrendsSection(r.policy_trends || []);
     refreshTenantTrendsTable();
@@ -1982,8 +1988,232 @@
     }
   }
 
+  function renderImmutabilityFindingCards(items, emptyText) {
+    if (!items || !items.length) {
+      return `<div class="empty-state">${esc(emptyText)}</div>`;
+    }
+    return `
+      <div class="anomaly-list">
+        ${items.map((f) => {
+          const sevBadge = f.severity === "CRITICAL" ? "badge-danger" : "badge-warn";
+          const modeBadge = f.retention_lock_mode === "compliance"
+            ? "badge-danger"
+            : f.retention_lock_mode === "governance"
+              ? "badge-cloud"
+              : "badge-neutral";
+          const minStr = f.mtree_min_days != null ? `${f.mtree_min_days}d` : "n/a";
+          const maxStr = f.mtree_max_days != null ? `${f.mtree_max_days}d` : "n/a";
+          const defStr = f.dd_default_retention_days != null ? `${f.dd_default_retention_days}d` : "n/a";
+          const choices = [f.resolution_action, ...(f.alternative_actions || [])].filter(Boolean);
+          const strategySelect = choices.length > 1
+            ? `<select class="imm-strategy-select" data-finding-id="${esc(f.finding_id)}" style="width:auto;min-width:210px;">
+                 ${choices.map((act) => `<option value="${esc(act)}">${esc(act)}</option>`).join("")}
+               </select>`
+            : "";
+          const actionBtns = f.can_auto_resolve
+            ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                 ${strategySelect}
+                 <button class="btn btn-secondary btn-sm" type="button" data-imm-preview="${esc(f.finding_id)}">Dry-Run</button>
+                 <button class="btn btn-primary btn-sm" type="button" data-imm-resolve="${esc(f.finding_id)}">Resolve</button>
+               </div>`
+            : `<span class="badge badge-neutral">Manual / Compliance Guard</span>`;
+
+          return `
+            <div class="anomaly-item">
+              <div class="anomaly-head">
+                <div>
+                  <span class="badge ${sevBadge}">${esc(f.severity)}</span>
+                  <span class="badge ${modeBadge}" style="margin-left:4px;">${esc((f.retention_lock_mode || "disabled").toUpperCase())}</span>
+                  <strong class="mono" style="margin-left:8px;">${esc(f.finding_id)} · ${esc(f.dd_name)}:${esc(f.mtree_path)}</strong>
+                  <span class="mono" style="color:var(--ink-subtle);font-size:12px;margin-left:8px;">${esc(f.issue_code)}</span>
+                </div>
+                ${actionBtns}
+              </div>
+              <div class="mono" style="font-size:12px;margin:6px 0;color:var(--ink-muted);">
+                NW Policy (${esc(f.policy_name)}/${esc(f.workflow_name)}): <strong>${esc(f.nw_retention_days)}d</strong> &middot;
+                DD MTree Min..Max: <strong>${esc(minStr)} .. ${esc(maxStr)}</strong> &middot;
+                DD Own/Auto: <strong>${esc(defStr)}</strong> &middot;
+                Blocked/Reclaimable: <strong>${Number(f.reclaimable_or_blocked_gib || 0).toLocaleString()} GiB</strong>
+                ${f.earliest_unlock_at ? ` &middot; Earliest Unlock: <strong>${esc(new Date(f.earliest_unlock_at).toLocaleString())}</strong>` : ""}
+              </div>
+              <div class="reason-text" style="max-width:none;">${esc(f.summary)}</div>
+              <div class="reason-text" style="max-width:none;color:var(--ink-subtle);margin-top:4px;"><strong>Root Cause:</strong> ${esc(f.root_cause)}</div>
+              ${(f.resolution_steps || []).length ? `
+                <ol class="incident-runbook" style="margin-top:8px;">
+                  ${f.resolution_steps.map((s) => `<li>${esc(s)}</li>`).join("")}
+                </ol>
+              ` : ""}
+              ${(f.exact_commands || []).length ? `
+                <pre class="snippet-code" style="margin-top:8px;">${esc(f.exact_commands.join("\n"))}</pre>
+              ` : ""}
+            </div>
+          `;
+        }).join("")}
+      </div>
+    `;
+  }
+
+  function renderImmutabilityTab(compAnomalies, immFindings) {
+    const comps = compAnomalies || [];
+    const findings = immFindings || [];
+    const mismatches = findings.filter((f) => f.category === "POLICY_MISMATCH");
+    const stalled = findings.filter((f) => f.category === "MATCH_CLEANUP_STALLED");
+    const totalBlocked = findings.reduce((acc, f) => acc + Number(f.reclaimable_or_blocked_gib || 0), 0);
+    const totalWastedComp = comps.reduce((acc, c) => acc + Number(c.wasted_post_comp_gib || 0), 0);
+
+    $("count-immutability").textContent = String(comps.length + findings.length);
+    $("immutability-kpis").innerHTML = `
+      <div class="health-kpi-card">
+        <span>Compression Inconsistencies</span>
+        <strong>${comps.length}</strong>
+        <small>~${totalWastedComp.toLocaleString(undefined, { maximumFractionDigits: 0 })} GiB extra physical</small>
+      </div>
+      <div class="health-kpi-card">
+        <span>Policy Mismatches (NW vs DD)</span>
+        <strong>${mismatches.length}</strong>
+        <small>NW Expiry vs MTree Min/Max/Own</small>
+      </div>
+      <div class="health-kpi-card">
+        <span>Policy Match — Cleanup Stalled</span>
+        <strong>${stalled.length}</strong>
+        <small>Snapshots / Locks / Clean / Orphans</small>
+      </div>
+      <div class="health-kpi-card">
+        <span>Blocked / Reclaimable Space</span>
+        <strong>${totalBlocked.toLocaleString(undefined, { maximumFractionDigits: 1 })} GiB</strong>
+        <small>Across immutable MTrees</small>
+      </div>
+    `;
+
+    if (!comps.length) {
+      $("compression-anomalies-content").innerHTML = `<div class="empty-state">All MTrees and savesets show consistent compression ratios across peers.</div>`;
+    } else {
+      $("compression-anomalies-content").innerHTML = `
+        <div class="anomaly-list">
+          ${comps.map((c) => `
+            <div class="anomaly-item">
+              <div class="anomaly-head">
+                <div>
+                  <span class="badge ${c.severity === "CRITICAL" ? "badge-danger" : "badge-warn"}">${esc(c.severity)}</span>
+                  <span class="badge badge-danger" style="margin-left:4px;">${esc(c.issue_code)}</span>
+                  ${c.immutability_enabled ? `<span class="badge badge-cloud" style="margin-left:4px;">IMMUTABLE (${esc((c.retention_lock_mode || "").toUpperCase())})</span>` : ""}
+                  <strong class="mono" style="margin-left:8px;">
+                    ${c.scope === "mtree" ? `${esc(c.dd_name)}:${esc(c.mtree_path)}` : `${esc(c.client)}:${esc(c.saveset_name)}`}
+                  </strong>
+                </div>
+                <div class="mono" style="font-size:12.5px;">
+                  <strong>${Number(c.actual_comp_ratio).toFixed(2)}x</strong> vs peers <strong>${Number(c.peer_median_comp_ratio).toFixed(1)}x</strong>
+                  (${Number(c.ratio_vs_peer_pct).toFixed(1)}%) &middot; Wasted <strong>~${Number(c.wasted_post_comp_gib).toLocaleString()} GiB</strong>
+                </div>
+              </div>
+              <div class="reason-text" style="max-width:none;margin-top:6px;">${esc(c.summary)}</div>
+              ${(c.probable_causes || []).length ? `
+                <ul class="incident-runbook" style="margin-top:6px;">
+                  ${c.probable_causes.map((x) => `<li><strong>Cause:</strong> ${esc(x)}</li>`).join("")}
+                </ul>
+              ` : ""}
+              ${(c.recommended_actions || []).length ? `
+                <ol class="incident-runbook" style="margin-top:6px;">
+                  ${c.recommended_actions.map((x) => `<li>${esc(x)}</li>`).join("")}
+                </ol>
+              ` : ""}
+            </div>
+          `).join("")}
+        </div>
+      `;
+    }
+
+    $("immutability-mismatches-content").innerHTML = renderImmutabilityFindingCards(
+      mismatches,
+      "No NetWorker vs DD MTree Retention Lock min/max policy mismatches detected."
+    );
+    $("immutability-stalled-content").innerHTML = renderImmutabilityFindingCards(
+      stalled,
+      "No stalled MTree cleanups detected among matched retention policies."
+    );
+
+    // Wire per-card Dry-Run & Resolve buttons
+    document.querySelectorAll("[data-imm-preview]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fid = btn.getAttribute("data-imm-preview");
+        const sel = document.querySelector(`.imm-strategy-select[data-finding-id="${fid}"]`);
+        resolveImmutabilityAction({ finding_id: fid, resolve_all: false, apply: false, strategy_override: sel ? sel.value : null });
+      });
+    });
+    document.querySelectorAll("[data-imm-resolve]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fid = btn.getAttribute("data-imm-resolve");
+        const sel = document.querySelector(`.imm-strategy-select[data-finding-id="${fid}"]`);
+        resolveImmutabilityAction({ finding_id: fid, resolve_all: false, apply: true, strategy_override: sel ? sel.value : null });
+      });
+    });
+  }
+
+  async function refreshImmutabilityAudit() {
+    if (!hasActiveInstance()) return;
+    try {
+      const res = await apiFetch(instUrl(`/immutability/audit?mock=${isMockSelected()}`));
+      renderImmutabilityTab(res.compression_anomalies || [], res.immutability_findings || []);
+      showToast(`Immutability audit refreshed (${res.compression_anomalies_count} comp, ${res.policy_mismatches_count} mismatch, ${res.stalled_cleanups_count} stalled)`);
+    } catch (err) {
+      showToast(`Immutability audit failed: ${err.message}`);
+    }
+  }
+
+  async function resolveImmutabilityAction(opts) {
+    if (!hasActiveInstance()) return;
+    try {
+      const res = await apiFetch(instUrl("/immutability/resolve"), {
+        method: "POST",
+        body: JSON.stringify({
+          finding_id: opts.finding_id || null,
+          resolve_all: Boolean(opts.resolve_all),
+          apply: Boolean(opts.apply),
+          strategy_override: opts.strategy_override || null,
+          mock: isMockSelected(),
+        }),
+      });
+      const items = res.resolutions || [];
+      $("immutability-resolve-output").innerHTML = items.length
+        ? items.map((r) => `
+            <div class="anomaly-item" style="margin-bottom:6px;">
+              <div>
+                <span class="badge ${r.ok ? (r.executed ? "badge-ok" : "badge-cloud") : "badge-danger"}">
+                  ${r.executed ? (r.ok ? "RESOLVED" : "FAILED") : "DRY-RUN PREVIEW"}
+                </span>
+                <strong class="mono" style="margin-left:8px;">${esc(r.finding_id)} &rarr; ${esc(r.action)}</strong>
+                <span class="mono" style="margin-left:8px;font-size:12px;">${esc(r.dd_name)}:${esc(r.mtree_path)}</span>
+              </div>
+              <div class="reason-text" style="max-width:none;margin-top:4px;">${esc(r.summary)}</div>
+              ${(r.actions_taken || []).length ? `<ul class="incident-runbook" style="margin-top:4px;">${r.actions_taken.map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : ""}
+            </div>
+          `).join("")
+        : `<div class="empty-state">No auto-resolvable immutability findings remaining.</div>`;
+
+      if (res.post_audit) {
+        renderImmutabilityTab(res.post_audit.compression_anomalies || [], res.post_audit.immutability_findings || []);
+      }
+      showToast(opts.apply ? `Resolved ${res.resolved_count} immutability finding(s)` : `Previewed ${res.resolved_count} safe fix(es)`);
+    } catch (err) {
+      showToast(`Resolution failed: ${err.message}`);
+    }
+  }
+
   async function init() {
     bindEvents();
+    if ($("btn-refresh-immutability")) {
+      $("btn-refresh-immutability").addEventListener("click", refreshImmutabilityAudit);
+    }
+    if ($("btn-resolve-all-immutability-preview")) {
+      $("btn-resolve-all-immutability-preview").addEventListener("click", () =>
+        resolveImmutabilityAction({ resolve_all: true, apply: false })
+      );
+    }
+    if ($("btn-resolve-all-immutability")) {
+      $("btn-resolve-all-immutability").addEventListener("click", () =>
+        resolveImmutabilityAction({ resolve_all: true, apply: true })
+      );
+    }
     await handleCyberArkTokenLaunchIfPresent();
     await refreshAuthStatus();
     await refreshInstanceList();

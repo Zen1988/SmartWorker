@@ -124,6 +124,9 @@
         <button class="tab-btn" role="tab" data-tab="tab-schedules" id="tab-btn-schedules">
           Schedule Audit &amp; Onboarding <span id="count-schedules" class="tab-count">0</span>
         </button>
+        <button class="tab-btn" role="tab" data-tab="tab-immutability" id="tab-btn-immutability">
+          Immutability &amp; Compression <span id="count-immutability" class="tab-count">0</span>
+        </button>
         <button class="tab-btn" role="tab" data-tab="tab-cli" id="tab-btn-cli">
           Direct CLI Console
         </button>
@@ -297,6 +300,46 @@
             <span>Click "1-Click Apply Merge" on any card to consolidate workflows &amp; add hourly blackouts</span>
           </div>
           <div id="schedule-merges-content"></div>
+        </div>
+      </div>
+
+      <!-- Tab 3b2: Immutability (MTree Retention Lock), Compression Consistency & Stalled Cleanup -->
+      <div id="tab-immutability" class="tab-panel">
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>Immutability &amp; Compression Health Summary</h3>
+            <div class="self-actions">
+              <button id="btn-refresh-immutability" class="btn btn-secondary btn-sm" type="button">Refresh Audit</button>
+              <button id="btn-resolve-all-immutability-preview" class="btn btn-secondary btn-sm" type="button">Preview Safe Fixes</button>
+              <button id="btn-resolve-all-immutability" class="btn btn-primary btn-sm" type="button">Resolve All Safe Issues</button>
+            </div>
+          </div>
+          <div id="immutability-kpis" class="health-kpi-grid" style="margin-bottom:12px;"></div>
+          <div id="immutability-resolve-output" style="margin-bottom:12px;"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>1. Compression Inconsistency Audit (e.g., 1x vs 30x Peers)</h3>
+            <span>Flags MTrees &amp; savesets where compression is not happening or severely lags peers (CRITICAL when combined with Retention Lock)</span>
+          </div>
+          <div id="compression-anomalies-content"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>2a. Retention Policy Mismatches (NetWorker Expiry vs DD MTree Min/Max &amp; DD Retention)</h3>
+            <span>Detects NW expiry &lt; DD MTree min, NW expiry &gt; DD MTree max, or DD own retention &gt; NW policy — with 1-click alignment</span>
+          </div>
+          <div id="immutability-mismatches-content"></div>
+        </div>
+
+        <div class="tier-section">
+          <div class="tier-head">
+            <h3>2b. Policy Matches — Yet MTree Cleanup Stalled (Blockers &amp; Resolution)</h3>
+            <span>Pinpoints stale snapshots, unpurged NW savesets, Governance locks (revertible), Compliance locks (strict wait), replication lag, orphaned files &amp; overdue DD clean</span>
+          </div>
+          <div id="immutability-stalled-content"></div>
         </div>
       </div>
 

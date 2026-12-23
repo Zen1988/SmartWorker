@@ -17,6 +17,7 @@ from smartworker.models import (
     DataDomainStatus,
     FailedJob,
     FileIndexEntry,
+    MTreeTelemetry,
     NetWorkerDevice,
     SavesetRecord,
     StaleSaveset,
@@ -88,6 +89,79 @@ class MockEnvironment:
                     "/data/col1/nw_dd01_web": 9_000.0,
                     "/data/col1/nw_dd01_vm": 14_000.0,
                 },
+                mtrees=[
+                    MTreeTelemetry(
+                        dd_name="dd01",
+                        mtree_path="/data/col1/nw_dd01_erp",
+                        pre_comp_gib=26_000.0,
+                        post_comp_gib=896.5,
+                        global_comp_factor=14.5,
+                        local_comp_factor=2.0,
+                        total_comp_ratio=29.0,
+                        compression_enabled=True,
+                        retention_lock_enabled=True,
+                        retention_lock_mode="governance",
+                        min_retention_days=7.0,
+                        max_retention_days=90.0,
+                        dd_default_retention_days=14.0,
+                        automatic_retention_lock=False,
+                        locked_files_count=180,
+                        locked_gib=896.5,
+                        expired_locked_files_count=0,
+                        expired_unreclaimed_gib=0.0,
+                        dd_clean_enabled=True,
+                        dd_last_clean_at=self.now - timedelta(days=4),
+                    ),
+                    MTreeTelemetry(
+                        dd_name="dd01",
+                        mtree_path="/data/col1/nw_dd01_web",
+                        pre_comp_gib=9_000.0,
+                        post_comp_gib=290.3,
+                        global_comp_factor=15.5,
+                        local_comp_factor=2.0,
+                        total_comp_ratio=31.0,
+                        compression_enabled=True,
+                        retention_lock_enabled=True,
+                        retention_lock_mode="governance",
+                        min_retention_days=30.0,  # MISMATCH: NW policy is 14d, but DD MTree min is 30d!
+                        max_retention_days=90.0,
+                        dd_default_retention_days=30.0,
+                        automatic_retention_lock=True,
+                        locked_files_count=94,
+                        locked_gib=290.3,
+                        expired_locked_files_count=18,
+                        expired_unreclaimed_gib=420.0,
+                        earliest_unlock_at=self.now + timedelta(days=16),
+                        dd_clean_enabled=True,
+                        dd_last_clean_at=self.now - timedelta(days=4),
+                    ),
+                    MTreeTelemetry(
+                        dd_name="dd01",
+                        mtree_path="/data/col1/nw_dd01_vm",
+                        pre_comp_gib=14_000.0,
+                        post_comp_gib=13_333.3,  # 1.05x compression vs ~30x peers!
+                        global_comp_factor=1.02,
+                        local_comp_factor=1.03,
+                        total_comp_ratio=1.05,
+                        compression_enabled=True,
+                        retention_lock_enabled=True,
+                        retention_lock_mode="governance",
+                        min_retention_days=14.0,  # MATCHES NW policy (21d within 14d..90d) — yet cleanup stalled!
+                        max_retention_days=90.0,
+                        dd_default_retention_days=21.0,
+                        automatic_retention_lock=False,
+                        locked_files_count=142,
+                        locked_gib=13_333.3,
+                        expired_locked_files_count=24,
+                        expired_unreclaimed_gib=1_850.0,
+                        earliest_unlock_at=self.now + timedelta(days=3),
+                        stale_snapshots=["snap-nw-vm-expired-20261115", "snap-nw-vm-expired-20261122"],
+                        orphaned_files_count=11,
+                        orphaned_gib=640.0,
+                        dd_clean_enabled=True,
+                        dd_last_clean_at=self.now - timedelta(days=9),
+                    ),
+                ],
                 source_backend="mock",
                 cloud_tier_enabled=True,
                 cloud_total_gib=200_000.0,
@@ -104,6 +178,30 @@ class MockEnvironment:
                 last_clean_at=self.now - timedelta(days=2),
                 clean_running=False,
                 mtree_usage_gib={"/data/col1/nw_dd02_archive": 68_000.0},
+                mtrees=[
+                    MTreeTelemetry(
+                        dd_name="dd02",
+                        mtree_path="/data/col1/nw_dd02_archive",
+                        pre_comp_gib=68_000.0,
+                        post_comp_gib=2_312.9,
+                        global_comp_factor=14.7,
+                        local_comp_factor=2.0,
+                        total_comp_ratio=29.4,
+                        compression_enabled=True,
+                        retention_lock_enabled=True,
+                        retention_lock_mode="compliance",
+                        min_retention_days=14.0,
+                        max_retention_days=30.0,  # MISMATCH: NW policy is 60d > DD MTree max 30d!
+                        dd_default_retention_days=30.0,
+                        automatic_retention_lock=False,
+                        locked_files_count=410,
+                        locked_gib=2_312.9,
+                        expired_locked_files_count=0,
+                        expired_unreclaimed_gib=0.0,
+                        dd_clean_enabled=True,
+                        dd_last_clean_at=self.now - timedelta(days=2),
+                    ),
+                ],
                 source_backend="mock",
                 cloud_tier_enabled=True,
                 cloud_total_gib=200_000.0,
@@ -131,6 +229,8 @@ class MockEnvironment:
                 latest_full_logical_gib=24_000.0,
                 daily_incr_logical_gib=600.0,
                 current_post_comp_gib=12_500.0,
+                mtree_name="/data/col1/nw_dd01_erp",
+                immutability_enabled=True,
             ),
             WorkflowTree(
                 policy_name="Prod_FS",
@@ -168,6 +268,8 @@ class MockEnvironment:
                 latest_full_logical_gib=6_500.0,
                 daily_incr_logical_gib=120.0,
                 current_post_comp_gib=5_200.0,
+                mtree_name="/data/col1/nw_dd01_web",
+                immutability_enabled=True,
             ),
             WorkflowTree(
                 policy_name="Prod_VM",
@@ -180,6 +282,8 @@ class MockEnvironment:
                 latest_full_logical_gib=5_500.0,
                 daily_incr_logical_gib=100.0,
                 current_post_comp_gib=4_500.0,
+                mtree_name="/data/col1/nw_dd01_vm",
+                immutability_enabled=True,
             ),
             WorkflowTree(
                 policy_name="Prod_Archive",
@@ -192,6 +296,8 @@ class MockEnvironment:
                 latest_full_logical_gib=9_000.0,
                 daily_incr_logical_gib=80.0,
                 current_post_comp_gib=11_000.0,
+                mtree_name="/data/col1/nw_dd02_archive",
+                immutability_enabled=True,
             ),
         ]
 
@@ -922,10 +1028,79 @@ class MockDataDomainAdapter(DataDomainAdapter):
 
     def start_filesys_clean(self) -> tuple[bool, str]:
         self.clean_started += 1
-        self.env.data_domains[self.name].clean_running = True
+        dd = self.env.data_domains[self.name]
+        dd.clean_running = True
+        dd.last_clean_at = self.env.now
+        for mt in dd.mtrees:
+            mt.dd_last_clean_at = self.env.now
+            if not mt.stale_snapshots and mt.expired_locked_files_count == 0:
+                mt.expired_unreclaimed_gib = 0.0
+                mt.orphaned_files_count = 0
+                mt.orphaned_gib = 0.0
         return True, f"[MOCK] Started filesys clean on {self.name}"
 
     def start_data_movement(self, mtrees: list[str] | None = None) -> tuple[bool, str]:
         self.data_movement_started += 1
         self.env.data_domains[self.name].data_movement_running = True
         return True, f"[MOCK] Started data-movement on {self.name} (mtrees={mtrees or 'all'})"
+
+    def list_mtree_telemetry(self) -> list[MTreeTelemetry]:
+        return list(self.env.data_domains[self.name].mtrees)
+
+    def set_mtree_retention_lock_bounds(
+        self,
+        mtree_path: str,
+        min_days: int | None = None,
+        max_days: int | None = None,
+    ) -> tuple[bool, str]:
+        dd = self.env.data_domains[self.name]
+        for mt in dd.mtrees:
+            if mt.mtree_path == mtree_path:
+                changes: list[str] = []
+                if min_days is not None:
+                    mt.min_retention_days = float(min_days)
+                    if mt.dd_default_retention_days is not None and mt.dd_default_retention_days > float(min_days):
+                        mt.dd_default_retention_days = float(min_days)
+                    changes.append(f"min={min_days}d")
+                if max_days is not None:
+                    mt.max_retention_days = float(max_days)
+                    changes.append(f"max={max_days}d")
+                return True, f"[MOCK] Updated MTree retention-lock bounds on {self.name}:{mtree_path} ({', '.join(changes)})"
+        return False, f"[MOCK] MTree {mtree_path} not found on {self.name}"
+
+    def revert_governance_retention_lock(
+        self,
+        mtree_path: str,
+        paths: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        dd = self.env.data_domains[self.name]
+        for mt in dd.mtrees:
+            if mt.mtree_path == mtree_path:
+                if mt.retention_lock_mode == "compliance":
+                    return False, (
+                        f"[MOCK] BLOCKED: Cannot revert retention lock on {self.name}:{mtree_path} — "
+                        "Compliance mode is immutable by DDOS design."
+                    )
+                reverted = mt.expired_locked_files_count
+                mt.expired_locked_files_count = 0
+                mt.earliest_unlock_at = None
+                return True, (
+                    f"[MOCK] Reverted Governance retention-lock on {reverted} expired file(s) in "
+                    f"{self.name}:{mtree_path}"
+                )
+        return False, f"[MOCK] MTree {mtree_path} not found on {self.name}"
+
+    def expire_mtree_snapshots(
+        self,
+        mtree_path: str,
+        snapshot_names: list[str],
+    ) -> tuple[bool, str]:
+        dd = self.env.data_domains[self.name]
+        for mt in dd.mtrees:
+            if mt.mtree_path == mtree_path:
+                to_drop = set(snapshot_names)
+                before = len(mt.stale_snapshots)
+                mt.stale_snapshots = [s for s in mt.stale_snapshots if s not in to_drop]
+                removed = before - len(mt.stale_snapshots)
+                return True, f"[MOCK] Expired {removed} stale snapshot(s) on {self.name}:{mtree_path}"
+        return False, f"[MOCK] MTree {mtree_path} not found on {self.name}"

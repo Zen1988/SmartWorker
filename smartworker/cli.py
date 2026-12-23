@@ -160,6 +160,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mig.add_argument("--state-db", help="Source SQLite smartworker.db path for one NetWorker instance")
     p_mig.add_argument("--instance-id", default="nw-prod-1", help="Instance ID / PG schema target for --state-db (default: nw-prod-1)")
 
+    # `immutability-audit` command (Compression inconsistency + MTree Retention Lock mismatch & stalled cleanup)
+    p_imm = sub.add_parser(
+        "immutability-audit",
+        help="Audit compression consistency (e.g., 1x vs 30x peers), DD MTree min/max vs NetWorker expiry, and stalled MTree cleanups",
+    )
+    p_imm.add_argument("-c", "--config", help="Path to smartworker.toml config file")
+    p_imm.add_argument("--mock", action="store_true", help="Run against built-in mock simulator")
+    p_imm.add_argument("--json", dest="json_out", action="store_true", help="Output structured JSON")
+
+    # `immutability-resolve` command
+    p_imm_res = sub.add_parser(
+        "immutability-resolve",
+        help="Preview (--dry-run) or execute (--apply) safe remediation for immutability mismatches & stalled MTree cleanups",
+    )
+    p_imm_res.add_argument("-c", "--config", help="Path to smartworker.toml config file")
+    p_imm_res.add_argument("--finding-id", help="Specific finding ID (e.g. IMM-001)")
+    p_imm_res.add_argument("--all", dest="resolve_all", action="store_true", help="Resolve all auto-resolvable findings")
+    p_imm_res.add_argument(
+        "--strategy",
+        help="Optional override (e.g. ALIGN_MTREE_MIN_MAX or ALIGN_NW_RETENTION_TO_MTREE)",
+    )
+    p_imm_res.add_argument("--apply", action="store_true", help="Execute remediation (default is dry-run preview)")
+    p_imm_res.add_argument("--mock", action="store_true", help="Run against built-in mock simulator")
+    p_imm_res.add_argument("--json", dest="json_out", action="store_true", help="Output structured JSON")
+
     return parser
 
 
@@ -534,6 +559,120 @@ def _cmd_migrate_sqlite_to_pg(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_immutability_audit(args: argparse.Namespace) -> int:
+    from datetime import datetime, timedelta, timezone
+    from smartworker.adapters.mock import MockEnvironment
+    from smartworker.engines.immutability_engine import (
+        audit_compression_consistency,
+        audit_immutability_and_cleanup,
+        collect_mtree_telemetry,
+    )
+
+    cfg = load_config(args.config)
+    now_dt = datetime.now(timezone.utc)
+    mock_env = MockEnvironment() if args.mock else None
+    nw, dd_adapters = build_adapters(cfg, mock=bool(args.mock), mock_env=mock_env)
+    dd_statuses = [dd.get_status() for dd in dd_adapters]
+    dd_by_name = {s.name: a for s, a in zip(dd_statuses, dd_adapters)}
+    mtrees_by_dd = collect_mtree_telemetry(dd_statuses, dd_by_name)
+    workflows = nw.list_workflow_trees()
+    schedules = nw.list_workflow_schedules()
+    stale_savesets = nw.list_stale_savesets()
+    full_savesets = nw.list_recent_full_savesets(since=now_dt - timedelta(days=45))
+
+    comp = audit_compression_consistency(dd_statuses, mtrees_by_dd, full_savesets, workflows, cfg.immutability_audit)
+    findings = audit_immutability_and_cleanup(
+        dd_statuses, mtrees_by_dd, workflows, schedules, stale_savesets, cfg.immutability_audit, now=now_dt
+    )
+
+    if args.json_out:
+        from dataclasses import asdict
+
+        print(
+            json.dumps(
+                {
+                    "compression_anomalies": [asdict(a) for a in comp],
+                    "immutability_findings": [asdict(f) for f in findings],
+                },
+                indent=2,
+                default=str,
+            )
+        )
+        return 0
+
+    print(f"Compression Anomalies ({len(comp)}):")
+    for a in comp:
+        print(
+            f"  - [{a.severity}][{a.issue_code}] {a.anomaly_id} | {a.dd_name}:{a.mtree_path or a.saveset_name} | "
+            f"{a.actual_comp_ratio:.2f}x vs peer {a.peer_median_comp_ratio:.1f}x (wasted ~{a.wasted_post_comp_gib:,.1f} GiB)"
+        )
+        print(f"      {a.summary}")
+    print(f"\nImmutability & Stalled MTree Cleanup Findings ({len(findings)}):")
+    for f in findings:
+        print(
+            f"  - [{f.severity}][{f.category}][{f.issue_code}] {f.finding_id} | {f.dd_name}:{f.mtree_path} | "
+            f"mode={f.retention_lock_mode} NW={f.nw_retention_days}d DD={f.mtree_min_days}..{f.mtree_max_days}d | "
+            f"action={f.resolution_action}"
+        )
+        print(f"      {f.summary}")
+    return 0
+
+
+def _cmd_immutability_resolve(args: argparse.Namespace) -> int:
+    from dataclasses import asdict
+    from datetime import datetime, timedelta, timezone
+    from smartworker.adapters.mock import MockEnvironment
+    from smartworker.engines.immutability_engine import (
+        audit_immutability_and_cleanup,
+        collect_mtree_telemetry,
+        resolve_all_immutability_findings,
+        resolve_immutability_finding,
+    )
+
+    if not args.resolve_all and not args.finding_id:
+        print("Error: pass --finding-id <IMM-001> or --all.", file=sys.stderr)
+        return 1
+
+    cfg = load_config(args.config)
+    now_dt = datetime.now(timezone.utc)
+    mock_env = MockEnvironment() if args.mock else None
+    nw, dd_adapters = build_adapters(cfg, mock=bool(args.mock), mock_env=mock_env)
+    dd_statuses = [dd.get_status() for dd in dd_adapters]
+    dd_by_name = {s.name: a for s, a in zip(dd_statuses, dd_adapters)}
+    mtrees_by_dd = collect_mtree_telemetry(dd_statuses, dd_by_name)
+    workflows = nw.list_workflow_trees()
+    schedules = nw.list_workflow_schedules()
+    stale_savesets = nw.list_stale_savesets()
+
+    findings = audit_immutability_and_cleanup(
+        dd_statuses, mtrees_by_dd, workflows, schedules, stale_savesets, cfg.immutability_audit, now=now_dt
+    )
+    if args.resolve_all:
+        results = resolve_all_immutability_findings(
+            findings, nw, dd_by_name, workflows, schedules, stale_savesets, cfg.immutability_audit, now=now_dt, apply=bool(args.apply)
+        )
+    else:
+        target = next((f for f in findings if f.finding_id == args.finding_id), None)
+        if target is None:
+            print(f"Error: finding '{args.finding_id}' not found.", file=sys.stderr)
+            return 1
+        results = [
+            resolve_immutability_finding(
+                target, nw, dd_by_name, workflows, schedules, stale_savesets, cfg.immutability_audit,
+                now=now_dt, apply=bool(args.apply), strategy_override=args.strategy
+            )
+        ]
+
+    if args.json_out:
+        print(json.dumps([asdict(r) for r in results], indent=2, default=str))
+        return 0
+
+    for r in results:
+        tag = "APPLIED" if r.executed else "DRY-RUN"
+        print(f"  - [{tag}][ok={r.ok}] {r.finding_id} -> {r.action} ({r.dd_name}:{r.mtree_path}): {r.summary}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -561,6 +700,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_unlock_user(args)
     if args.command == "migrate-sqlite-to-pg":
         return _cmd_migrate_sqlite_to_pg(args)
+    if args.command == "immutability-audit":
+        return _cmd_immutability_audit(args)
+    if args.command == "immutability-resolve":
+        return _cmd_immutability_resolve(args)
     return 1
 
 

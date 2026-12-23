@@ -275,6 +275,21 @@ class MonitoringConfig:
 
 
 @dataclass(slots=True)
+class ImmutabilityAuditConfig:
+    """Configuration for DD MTree Immutability (Retention Lock), Compression Consistency, and Stalled Cleanup Audit."""
+
+    enabled: bool = True
+    min_acceptable_comp_ratio: float = 2.0  # Flag <= 2.0x as compression not happening (e.g., 1.0x)
+    peer_ratio_min_baseline: float = 5.0  # Peer median threshold above which severe laggards are flagged
+    peer_outlier_fraction: float = 0.25  # Flag when actual ratio <= 25% of peer median (e.g. 1x vs 30x)
+    min_pre_comp_gib_for_comp_check: float = 100.0  # Ignore tiny/empty MTrees or savesets
+    unreclaimed_gib_threshold: float = 50.0  # Flag stalled cleanup when unreclaimed expired data >= threshold
+    clean_overdue_days: int = 7  # Flag DD clean overdue if last clean > N days ago while cleanable data sits
+    replication_lag_warn_hours: float = 24.0  # Flag MTree replication lag pinning base snapshots
+    allow_governance_revert: bool = True  # Allow Governance-mode lock revert (Compliance revert is ALWAYS forbidden)
+
+
+@dataclass(slots=True)
 class SmartWorkerConfig:
     db_path: str = "smartworker.db"
     require_quiet_window: bool = True
@@ -287,6 +302,7 @@ class SmartWorkerConfig:
     cloud_tier: CloudTierConfig = field(default_factory=CloudTierConfig)
     incidents: IncidentConfig = field(default_factory=IncidentConfig)
     schedule_audit: ScheduleAuditConfig = field(default_factory=ScheduleAuditConfig)
+    immutability_audit: ImmutabilityAuditConfig = field(default_factory=ImmutabilityAuditConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
     alerts: AlertConfig = field(default_factory=AlertConfig)
     syslog: SyslogConfig = field(default_factory=SyslogConfig)
@@ -496,6 +512,19 @@ def load_config(path: str | Path | None = None) -> SmartWorkerConfig:
         send_daily_email_on_poll=bool(mon_raw.get("send_daily_email_on_poll", False)),
     )
 
+    imm_raw = data.get("immutability_audit", {})
+    imm_cfg = ImmutabilityAuditConfig(
+        enabled=bool(imm_raw.get("enabled", True)),
+        min_acceptable_comp_ratio=float(imm_raw.get("min_acceptable_comp_ratio", 2.0)),
+        peer_ratio_min_baseline=float(imm_raw.get("peer_ratio_min_baseline", 5.0)),
+        peer_outlier_fraction=float(imm_raw.get("peer_outlier_fraction", 0.25)),
+        min_pre_comp_gib_for_comp_check=float(imm_raw.get("min_pre_comp_gib_for_comp_check", 100.0)),
+        unreclaimed_gib_threshold=float(imm_raw.get("unreclaimed_gib_threshold", 50.0)),
+        clean_overdue_days=int(imm_raw.get("clean_overdue_days", 7)),
+        replication_lag_warn_hours=float(imm_raw.get("replication_lag_warn_hours", 24.0)),
+        allow_governance_revert=bool(imm_raw.get("allow_governance_revert", True)),
+    )
+
     rules = list(DEFAULT_RETRY_RULES)
     if retry_cfg.rules_file:
         rules_path = Path(retry_cfg.rules_file)
@@ -515,6 +544,7 @@ def load_config(path: str | Path | None = None) -> SmartWorkerConfig:
         cloud_tier=cloud_cfg,
         incidents=inc_cfg,
         schedule_audit=sched_cfg,
+        immutability_audit=imm_cfg,
         security=sec_cfg,
         alerts=alert_cfg,
         syslog=sys_cfg,

@@ -11,6 +11,11 @@ from smartworker.db import StateStore
 from smartworker.engines.cleanup_engine import evaluate_and_cleanup
 from smartworker.engines.cloud_tier_engine import evaluate_and_offload_to_cloud_tier
 from smartworker.engines.growth_engine import detect_growth_anomalies
+from smartworker.engines.immutability_engine import (
+    audit_compression_consistency,
+    audit_immutability_and_cleanup,
+    collect_mtree_telemetry,
+)
 from smartworker.engines.incident_engine import detect_incidents, find_stuck_jobs
 from smartworker.engines.reconciler import reconcile_state
 from smartworker.engines.retry_engine import evaluate_and_retry_jobs
@@ -266,6 +271,29 @@ class SmartWorkerOrchestrator:
             default_comp_ratio=self.cfg.steering.cold_start_local_comp_ratio,
         )
 
+        # 10. Compression Consistency (e.g., 1x vs 30x peers) & Immutability (MTree Retention Lock / Stalled Cleanup) Audit
+        mtrees_by_dd = collect_mtree_telemetry(dd_statuses, dd_adapters_by_name)
+        compression_anomalies = audit_compression_consistency(
+            dd_statuses=dd_statuses,
+            mtrees_by_dd=mtrees_by_dd,
+            savesets=full_savesets,
+            workflows=workflows,
+            cfg=self.cfg.immutability_audit,
+        )
+        immutability_findings = audit_immutability_and_cleanup(
+            dd_statuses=dd_statuses,
+            mtrees_by_dd=mtrees_by_dd,
+            workflows=workflows,
+            schedules=workflow_schedules,
+            stale_savesets=stale_savesets,
+            cfg=self.cfg.immutability_audit,
+            now=now_dt,
+        )
+        if compression_anomalies or immutability_findings:
+            self.store.record_immutability_audit(
+                run_id, now_dt, compression_anomalies, immutability_findings
+            )
+
         completed_at = datetime.now(timezone.utc)
         summary = {
             "mode": mode,
@@ -292,6 +320,9 @@ class SmartWorkerOrchestrator:
             "verifications_confirmed_issue": sum(1 for v in backup_verifications if v.verdict == "CONFIRMED_ISSUE"),
             "verifications_warnings": sum(1 for v in backup_verifications if v.severity == "WARNING"),
             "policies_trended": len(policy_trends),
+            "compression_anomalies": len(compression_anomalies),
+            "immutability_mismatches": sum(1 for f in immutability_findings if f.category == "POLICY_MISMATCH"),
+            "immutability_stalled_cleanups": sum(1 for f in immutability_findings if f.category == "MATCH_CLEANUP_STALLED"),
         }
         report = RunReport(
             run_id=run_id,
@@ -320,6 +351,8 @@ class SmartWorkerOrchestrator:
             schedule_gaps=schedule_gaps,
             backup_verifications=backup_verifications,
             policy_trends=policy_trends,
+            compression_anomalies=compression_anomalies,
+            immutability_findings=immutability_findings,
         )
         if self.cfg.syslog.enabled and self.cfg.monitoring.emit_syslog_on_poll:
             try:

@@ -174,3 +174,17 @@ verification_lookback_hours = 24
 emit_syslog_on_poll = true
 send_daily_email_on_poll = false
 
+[immutability_audit]
+# Audit DD MTree Retention Lock (Governance/Compliance) min/max vs NetWorker expiry,
+# flag compression inconsistencies (e.g., 1x vs 30x peers), and resolve stalled MTree cleanup
+enabled = true
+min_acceptable_comp_ratio = 2.0
+peer_ratio_min_baseline = 5.0
+peer_outlier_fraction = 0.25
+min_pre_comp_gib_for_comp_check = 100.0
+unreclaimed_gib_threshold = 50.0
+clean_overdue_days = 7
+replication_lag_warn_hours = 24.0
+allow_governance_revert = true
+
+

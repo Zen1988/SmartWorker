@@ -207,6 +207,9 @@ class SelfMetricsRegistry:
         self.schedule_merge_suggestions_active: int = 0
         self.verifications_confirmed_issue_active: int = 0
         self.verifications_warning_active: int = 0
+        self.compression_anomalies_active: int = 0
+        self.immutability_mismatches_active: int = 0
+        self.immutability_stalled_cleanups_active: int = 0
         self.dd_gauges: dict[str, dict[str, float]] = {}
 
     def mark_run_started(self, stage: str = "running") -> None:
@@ -261,6 +264,14 @@ class SelfMetricsRegistry:
                 )
                 self.verifications_warning_active = sum(
                     1 for v in verifs if v.get("severity") == "WARNING"
+                )
+                self.compression_anomalies_active = len(report.get("compression_anomalies", []) or [])
+                imm_f = report.get("immutability_findings", []) or []
+                self.immutability_mismatches_active = sum(
+                    1 for f in imm_f if f.get("category") == "POLICY_MISMATCH"
+                )
+                self.immutability_stalled_cleanups_active = sum(
+                    1 for f in imm_f if f.get("category") == "MATCH_CLEANUP_STALLED"
                 )
 
                 # Only count actual executed work in cumulative "work done" counters for apply mode,
@@ -497,6 +508,9 @@ class SelfMetricsRegistry:
                     "schedule_merge_suggestions_active": self.schedule_merge_suggestions_active,
                     "verifications_confirmed_issue_active": self.verifications_confirmed_issue_active,
                     "verifications_warning_active": self.verifications_warning_active,
+                    "compression_anomalies_active": self.compression_anomalies_active,
+                    "immutability_mismatches_active": self.immutability_mismatches_active,
+                    "immutability_stalled_cleanups_active": self.immutability_stalled_cleanups_active,
                     "data_domains": {k: dict(v) for k, v in self.dd_gauges.items()},
                 },
             }
@@ -617,6 +631,13 @@ class SelfMetricsRegistry:
             "# TYPE smartworker_backup_verifications_active gauge",
             f'smartworker_backup_verifications_active{{verdict="confirmed_issue"}} {g["verifications_confirmed_issue_active"]}',
             f'smartworker_backup_verifications_active{{verdict="warning"}} {g["verifications_warning_active"]}',
+            "# HELP smartworker_compression_anomalies_active Active DD MTree/saveset compression inconsistencies (e.g. 1x vs 30x peers).",
+            "# TYPE smartworker_compression_anomalies_active gauge",
+            f"smartworker_compression_anomalies_active {g['compression_anomalies_active']}",
+            "# HELP smartworker_immutability_findings_active Active DD MTree Retention Lock policy mismatches and stalled MTree cleanups.",
+            "# TYPE smartworker_immutability_findings_active gauge",
+            f'smartworker_immutability_findings_active{{category="policy_mismatch"}} {g["immutability_mismatches_active"]}',
+            f'smartworker_immutability_findings_active{{category="match_cleanup_stalled"}} {g["immutability_stalled_cleanups_active"]}',
         ])
 
         if g["data_domains"]:

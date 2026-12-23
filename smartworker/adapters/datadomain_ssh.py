@@ -12,7 +12,163 @@ from datetime import datetime, timezone
 
 from smartworker.adapters.base import AdapterError, DataDomainAdapter
 from smartworker.config import DataDomainNodeConfig
-from smartworker.models import DataDomainStatus
+from smartworker.models import DataDomainStatus, MTreeTelemetry
+
+
+def parse_dd_duration_days(text: str | None) -> float | None:
+    """Parse DDOS retention duration strings ('12 hours', '14 days', '1 year', '30d', '720h') into days."""
+    if not text:
+        return None
+    raw = text.strip().lower()
+    if raw in ("none", "n/a", "-", "disabled", "not set"):
+        return None
+    m = re.search(
+        r"(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>years?|yrs?|y|months?|mos?|weeks?|wks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m)\b",
+        raw,
+    )
+    if not m:
+        # Bare numeric value assumed to be days
+        num_m = re.match(r"^\d+(?:\.\d+)?$", raw)
+        return float(num_m.group(0)) if num_m else None
+    val = float(m.group("val"))
+    unit = m.group("unit")
+    if unit.startswith("y"):
+        return val * 365.0
+    if unit.startswith("mo"):
+        return val * 30.0
+    if unit.startswith("w"):
+        return val * 7.0
+    if unit.startswith("d"):
+        return val
+    if unit.startswith("h"):
+        return val / 24.0
+    if unit.startswith("m"):
+        return val / 1440.0
+    return None
+
+
+def parse_dd_mtree_compression(text: str) -> dict[str, float | None]:
+    """Parse `mtree show compression <path>` output.
+
+    Example DDOS output:
+      Total:
+        Pre-Comp (GiB): 30000.0
+        Post-Comp (GiB): 1000.0
+        Global-Comp Factor: 15.0x
+        Local-Comp Factor: 2.0x
+        Total-Comp Factor: 30.0x
+
+    Or tabular row format:
+      /data/col1/nw_dd01_web  30000.0  1000.0  15.0x  2.0x  30.0x
+    """
+    pre_comp: float | None = None
+    post_comp: float | None = None
+    g_comp: float | None = None
+    l_comp: float | None = None
+    t_comp: float | None = None
+
+    m_pre = re.search(r"pre-comp[^0-9]*([0-9.,]+)", text, re.IGNORECASE)
+    m_post = re.search(r"post-comp[^0-9]*([0-9.,]+)", text, re.IGNORECASE)
+    m_g = re.search(r"global-comp[^0-9]*([0-9.,]+)\s*x?", text, re.IGNORECASE)
+    m_l = re.search(r"local-comp[^0-9]*([0-9.,]+)\s*x?", text, re.IGNORECASE)
+    m_t = re.search(r"total-comp[^0-9]*([0-9.,]+)\s*x?", text, re.IGNORECASE)
+
+    if m_pre:
+        pre_comp = float(m_pre.group(1).replace(",", ""))
+    if m_post:
+        post_comp = float(m_post.group(1).replace(",", ""))
+    if m_g:
+        g_comp = float(m_g.group(1).replace(",", ""))
+    if m_l:
+        l_comp = float(m_l.group(1).replace(",", ""))
+    if m_t:
+        t_comp = float(m_t.group(1).replace(",", ""))
+
+    # Fallback tabular parser if key-value labels weren't matched
+    if pre_comp is None or t_comp is None:
+        row_re = re.compile(
+            r"^(?:/data/col1/\S+|Last\s+\d+\s+days|Total)\s+"
+            r"(?P<pre>[0-9.,]+)\s+(?P<post>[0-9.,]+)\s+"
+            r"(?P<g>[0-9.,]+)x\s+(?P<l>[0-9.,]+)x\s+(?P<t>[0-9.,]+)x",
+            re.IGNORECASE,
+        )
+        for line in text.splitlines():
+            rm = row_re.match(line.strip())
+            if rm:
+                pre_comp = float(rm.group("pre").replace(",", ""))
+                post_comp = float(rm.group("post").replace(",", ""))
+                g_comp = float(rm.group("g").replace(",", ""))
+                l_comp = float(rm.group("l").replace(",", ""))
+                t_comp = float(rm.group("t").replace(",", ""))
+                break
+
+    if t_comp is None and pre_comp and post_comp and post_comp > 0:
+        t_comp = pre_comp / post_comp
+
+    return {
+        "pre_comp_gib": pre_comp,
+        "post_comp_gib": post_comp,
+        "global_comp_factor": g_comp,
+        "local_comp_factor": l_comp,
+        "total_comp_ratio": t_comp,
+    }
+
+
+def parse_dd_mtree_retention_lock(text: str) -> dict[str, object]:
+    """Parse `mtree retention-lock status mtree <path>` and `mtree retention-lock show ...` output."""
+    lower = text.lower()
+    mode = "disabled"
+    if "compliance" in lower:
+        mode = "compliance"
+    elif "governance" in lower:
+        mode = "governance"
+
+    enabled = mode != "disabled" and ("enabled" in lower or "status: enabled" in lower or "mode:" in lower)
+    if re.search(r"status\s*:\s*disabled", lower) or "not enabled" in lower:
+        enabled = False
+        mode = "disabled"
+
+    min_days: float | None = None
+    max_days: float | None = None
+    default_days: float | None = None
+    auto_lock = False
+
+    m_min = re.search(r"min(?:imum)?[- ]retention[- ]period\s*[:=]\s*([^\n]+)", text, re.IGNORECASE)
+    if m_min:
+        min_days = parse_dd_duration_days(m_min.group(1))
+    m_max = re.search(r"max(?:imum)?[- ]retention[- ]period\s*[:=]\s*([^\n]+)", text, re.IGNORECASE)
+    if m_max:
+        max_days = parse_dd_duration_days(m_max.group(1))
+    m_def = re.search(r"(?:automatic|default)[- ]retention[- ]period\s*[:=]\s*([^\n]+)", text, re.IGNORECASE)
+    if m_def:
+        default_days = parse_dd_duration_days(m_def.group(1))
+    if re.search(r"automatic[- ]retention[- ]lock\s*[:=]\s*enabled", lower):
+        auto_lock = True
+
+    return {
+        "retention_lock_enabled": enabled,
+        "retention_lock_mode": mode,
+        "min_retention_days": min_days,
+        "max_retention_days": max_days,
+        "dd_default_retention_days": default_days,
+        "automatic_retention_lock": auto_lock,
+    }
+
+
+def parse_dd_mtree_snapshots(text: str) -> list[str]:
+    """Parse `snapshot list mtree <path>` output and return stale/expired snapshot names."""
+    stale: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("-") or line.lower().startswith("snapshot"):
+            continue
+        parts = line.split()
+        if not parts:
+            continue
+        lower = line.lower()
+        if "expired" in lower or "stale" in lower or "deleted" in lower:
+            stale.append(parts[0])
+    return stale
 
 
 def parse_dd_df_output(text: str) -> tuple[float, float, float]:
@@ -156,6 +312,61 @@ class DataDomainSshAdapter(DataDomainAdapter):
             )
         return proc.stdout
 
+    def list_mtree_telemetry(self) -> list[MTreeTelemetry]:
+        """Collect per-MTree compression, retention-lock (immutability), and snapshot telemetry via SSH."""
+        mtree_usage: dict[str, float] = {}
+        try:
+            mtree_usage = parse_dd_mtree_list(self._run_ssh("mtree list"))
+        except AdapterError:
+            return []
+
+        telemetry: list[MTreeTelemetry] = []
+        for mtree_path, pre_gib in mtree_usage.items():
+            comp: dict[str, float | None] = {}
+            try:
+                comp = parse_dd_mtree_compression(self._run_ssh(f"mtree show compression {mtree_path}"))
+            except AdapterError:
+                comp = {}
+
+            rl: dict[str, object] = {}
+            try:
+                rl_out = self._run_ssh(
+                    f"mtree retention-lock status mtree {mtree_path} && "
+                    f"mtree retention-lock show min-retention-period mtree {mtree_path} && "
+                    f"mtree retention-lock show max-retention-period mtree {mtree_path}"
+                )
+                rl = parse_dd_mtree_retention_lock(rl_out)
+            except AdapterError:
+                rl = {}
+
+            stale_snaps: list[str] = []
+            try:
+                stale_snaps = parse_dd_mtree_snapshots(self._run_ssh(f"snapshot list mtree {mtree_path}"))
+            except AdapterError:
+                stale_snaps = []
+
+            pre_val = float(comp.get("pre_comp_gib") or pre_gib or 0.0)
+            post_val = float(comp.get("post_comp_gib") or 0.0)
+            telemetry.append(
+                MTreeTelemetry(
+                    dd_name=self.cfg.name,
+                    mtree_path=mtree_path,
+                    pre_comp_gib=pre_val,
+                    post_comp_gib=post_val,
+                    global_comp_factor=comp.get("global_comp_factor"),
+                    local_comp_factor=comp.get("local_comp_factor"),
+                    total_comp_ratio=comp.get("total_comp_ratio"),
+                    retention_lock_enabled=bool(rl.get("retention_lock_enabled", False)),
+                    retention_lock_mode=str(rl.get("retention_lock_mode", "disabled")),
+                    min_retention_days=rl.get("min_retention_days"),  # type: ignore[arg-type]
+                    max_retention_days=rl.get("max_retention_days"),  # type: ignore[arg-type]
+                    dd_default_retention_days=rl.get("dd_default_retention_days"),  # type: ignore[arg-type]
+                    automatic_retention_lock=bool(rl.get("automatic_retention_lock", False)),
+                    stale_snapshots=stale_snaps,
+                )
+            )
+        return telemetry
+
     def get_status(self) -> DataDomainStatus:
         df_out = self._run_ssh("df")
         total_gib, used_gib, cleanable_gib = parse_dd_df_output(df_out)
@@ -221,3 +432,39 @@ class DataDomainSshAdapter(DataDomainAdapter):
             return True, f"DD SSH `data-movement start mtree {mtrees[0]}` triggered on {self.cfg.name}"
         self._run_ssh("data-movement start")
         return True, f"DD SSH `data-movement start` triggered on {self.cfg.name}"
+
+    def set_mtree_retention_lock_bounds(
+        self,
+        mtree_path: str,
+        min_days: int | None = None,
+        max_days: int | None = None,
+    ) -> tuple[bool, str]:
+        actions: list[str] = []
+        if min_days is not None:
+            self._run_ssh(f"mtree retention-lock set min-retention-period {int(min_days)}day mtree {mtree_path}")
+            actions.append(f"min-retention-period={int(min_days)}d")
+        if max_days is not None:
+            self._run_ssh(f"mtree retention-lock set max-retention-period {int(max_days)}day mtree {mtree_path}")
+            actions.append(f"max-retention-period={int(max_days)}d")
+        return True, f"DD SSH updated retention-lock on {self.cfg.name}:{mtree_path} ({', '.join(actions)})"
+
+    def revert_governance_retention_lock(
+        self,
+        mtree_path: str,
+        paths: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        if paths:
+            for p in paths:
+                self._run_ssh(f"mtree retention-lock revert {p}")
+            return True, f"DD SSH reverted Governance retention-lock on {len(paths)} path(s) in {mtree_path}"
+        self._run_ssh(f"mtree retention-lock revert {mtree_path}")
+        return True, f"DD SSH reverted Governance retention-lock on expired files in {self.cfg.name}:{mtree_path}"
+
+    def expire_mtree_snapshots(
+        self,
+        mtree_path: str,
+        snapshot_names: list[str],
+    ) -> tuple[bool, str]:
+        for snap in snapshot_names:
+            self._run_ssh(f"snapshot expire {snap} mtree {mtree_path}")
+        return True, f"DD SSH expired {len(snapshot_names)} snapshot(s) on {self.cfg.name}:{mtree_path}"

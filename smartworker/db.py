@@ -12,9 +12,12 @@ from smartworker.db_backend import DBConnection, is_postgres_dsn, redact_dsn
 from smartworker.models import (
     CleanupDecision,
     CloudTierDecision,
+    CompressionAnomaly,
     DataDomainStatus,
     DriftEvent,
     GrowthAnomaly,
+    ImmutabilityFinding,
+    ImmutabilityResolutionResult,
     IncidentAdvisory,
     MaintenanceAction,
     RetryDecision,
@@ -315,6 +318,62 @@ CREATE TABLE IF NOT EXISTS alert_history (
     sent INTEGER NOT NULL DEFAULT 0,
     send_ok INTEGER,
     message TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS compression_anomalies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    anomaly_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    dd_name TEXT NOT NULL,
+    mtree_path TEXT NOT NULL,
+    client TEXT NOT NULL,
+    saveset_name TEXT NOT NULL,
+    issue_code TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    actual_comp_ratio REAL NOT NULL,
+    peer_median_comp_ratio REAL NOT NULL,
+    wasted_post_comp_gib REAL NOT NULL,
+    immutability_enabled INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS immutability_findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    finding_id TEXT NOT NULL,
+    dd_name TEXT NOT NULL,
+    mtree_path TEXT NOT NULL,
+    policy_name TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    issue_code TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    retention_lock_mode TEXT NOT NULL,
+    nw_retention_days INTEGER NOT NULL,
+    mtree_min_days REAL,
+    mtree_max_days REAL,
+    policies_match INTEGER NOT NULL DEFAULT 0,
+    reclaimable_or_blocked_gib REAL NOT NULL DEFAULT 0,
+    resolution_action TEXT NOT NULL,
+    summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS immutability_resolutions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    applied_at TEXT NOT NULL,
+    resolution_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    dd_name TEXT NOT NULL,
+    mtree_path TEXT NOT NULL,
+    executed INTEGER NOT NULL DEFAULT 0,
+    ok INTEGER NOT NULL DEFAULT 1,
+    estimated_reclaim_gib REAL NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL,
+    actions_json TEXT NOT NULL
 );
 """
 
@@ -1144,5 +1203,119 @@ class StateStore:
     def list_recent_alerts(self, limit: int = 20) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             "SELECT * FROM alert_history ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- Immutability (MTree Retention Lock) & Compression Consistency Audit ----
+
+    def record_immutability_audit(
+        self,
+        run_id: str,
+        detected_at: datetime,
+        compression_anomalies: list[CompressionAnomaly],
+        immutability_findings: list[ImmutabilityFinding],
+    ) -> None:
+        if compression_anomalies:
+            self.conn.executemany(
+                """
+                INSERT INTO compression_anomalies
+                    (run_id, detected_at, anomaly_id, scope, dd_name, mtree_path,
+                     client, saveset_name, issue_code, severity, actual_comp_ratio,
+                     peer_median_comp_ratio, wasted_post_comp_gib, immutability_enabled, summary)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        run_id,
+                        _iso(detected_at),
+                        a.anomaly_id,
+                        a.scope,
+                        a.dd_name,
+                        a.mtree_path,
+                        a.client,
+                        a.saveset_name,
+                        a.issue_code,
+                        a.severity,
+                        a.actual_comp_ratio,
+                        a.peer_median_comp_ratio,
+                        a.wasted_post_comp_gib,
+                        1 if a.immutability_enabled else 0,
+                        a.summary,
+                    )
+                    for a in compression_anomalies
+                ],
+            )
+        if immutability_findings:
+            self.conn.executemany(
+                """
+                INSERT INTO immutability_findings
+                    (run_id, detected_at, finding_id, dd_name, mtree_path, policy_name,
+                     workflow_name, category, issue_code, severity, retention_lock_mode,
+                     nw_retention_days, mtree_min_days, mtree_max_days, policies_match,
+                     reclaimable_or_blocked_gib, resolution_action, summary)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        run_id,
+                        _iso(detected_at),
+                        f.finding_id,
+                        f.dd_name,
+                        f.mtree_path,
+                        f.policy_name,
+                        f.workflow_name,
+                        f.category,
+                        f.issue_code,
+                        f.severity,
+                        f.retention_lock_mode,
+                        f.nw_retention_days,
+                        f.mtree_min_days,
+                        f.mtree_max_days,
+                        1 if f.policies_match else 0,
+                        f.reclaimable_or_blocked_gib,
+                        f.resolution_action,
+                        f.summary,
+                    )
+                    for f in immutability_findings
+                ],
+            )
+        self.conn.commit()
+
+    def record_immutability_resolutions(
+        self,
+        applied_at: datetime,
+        resolutions: list[ImmutabilityResolutionResult],
+    ) -> None:
+        if not resolutions:
+            return
+        self.conn.executemany(
+            """
+            INSERT INTO immutability_resolutions
+                (applied_at, resolution_id, finding_id, action, dd_name, mtree_path,
+                 executed, ok, estimated_reclaim_gib, summary, actions_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    _iso(applied_at),
+                    r.resolution_id,
+                    r.finding_id,
+                    r.action,
+                    r.dd_name,
+                    r.mtree_path,
+                    1 if r.executed else 0,
+                    1 if r.ok else 0,
+                    r.estimated_reclaim_gib,
+                    r.summary,
+                    json.dumps(r.actions_taken),
+                )
+                for r in resolutions
+            ],
+        )
+        self.conn.commit()
+
+    def list_recent_immutability_resolutions(self, limit: int = 30) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM immutability_resolutions ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
         return [dict(r) for r in rows]

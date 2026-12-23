@@ -264,5 +264,43 @@ def render_text_report(report: RunReport) -> str:
                 f"{pt.total_window_post_comp_gib:>8.1f}G {arrow}{pt.delta_pct_vs_avg:>+6.1f}%"
             )
 
+    # 11. Compression Consistency Audit (e.g., 1x vs 30x Peers)
+    if report.compression_anomalies:
+        lines.append(f"\n[11] COMPRESSION CONSISTENCY AUDIT ({len(report.compression_anomalies)} flagged)")
+        for ca in report.compression_anomalies:
+            imm_tag = f" [IMMUTABLE:{ca.retention_lock_mode.upper()}]" if ca.immutability_enabled else ""
+            target = f"{ca.dd_name}:{ca.mtree_path}" if ca.scope == "mtree" else f"{ca.client}:{ca.saveset_name}"
+            lines.append(
+                f"  - [{ca.severity}][{ca.issue_code}] {ca.anomaly_id} | {target}{imm_tag} | "
+                f"actual={ca.actual_comp_ratio:.2f}x vs peer_median={ca.peer_median_comp_ratio:.1f}x "
+                f"(wasted ~{ca.wasted_post_comp_gib:,.1f} GiB)"
+            )
+            lines.append(f"      Summary: {ca.summary}")
+            for act in ca.recommended_actions[:2]:
+                lines.append(f"      Fix: {act}")
+
+    # 12. Immutability (MTree Retention Lock) Policy Mismatch & Stalled MTree Cleanup Audit
+    if report.immutability_findings:
+        mismatches = [f for f in report.immutability_findings if f.category == "POLICY_MISMATCH"]
+        stalled = [f for f in report.immutability_findings if f.category == "MATCH_CLEANUP_STALLED"]
+        lines.append(
+            f"\n[12] IMMUTABILITY & MTREE CLEANUP AUDIT "
+            f"(mismatches={len(mismatches)}, match_but_stalled={len(stalled)})"
+        )
+        for f in report.immutability_findings:
+            min_s = f"{f.mtree_min_days:g}d" if f.mtree_min_days is not None else "n/a"
+            max_s = f"{f.mtree_max_days:g}d" if f.mtree_max_days is not None else "n/a"
+            lines.append(
+                f"  - [{f.severity}][{f.category}][{f.issue_code}] {f.finding_id} | "
+                f"{f.dd_name}:{f.mtree_path} (mode={f.retention_lock_mode}, NW={f.nw_retention_days}d, "
+                f"DD min..max={min_s}..{max_s}, blocked=~{f.reclaimable_or_blocked_gib:,.1f} GiB)"
+            )
+            lines.append(f"      Summary: {f.summary}")
+            lines.append(
+                f"      Resolution: {f.resolution_action} (auto_resolve={f.can_auto_resolve})"
+            )
+            if f.exact_commands:
+                lines.append(f"      Commands: {' ; '.join(f.exact_commands[:3])}")
+
     lines.append("\n" + "=" * 96)
     return "\n".join(lines)

@@ -486,6 +486,204 @@ class InstanceContext:
                 },
             }
 
+    def get_immutability_audit(self, mock: bool | None = None) -> dict[str, Any]:
+        """Run a live read-only Compression Consistency + DD MTree Retention Lock & Stalled Cleanup audit."""
+        from smartworker.engines.immutability_engine import (
+            audit_compression_consistency,
+            audit_immutability_and_cleanup,
+            collect_mtree_telemetry,
+        )
+
+        use_mock = self.default_mock if mock is None else mock
+        cfg = copy.deepcopy(self.base_config)
+        now_dt = datetime.now(timezone.utc)
+
+        with self._lock:
+            nw, dd_adapters = build_adapters(
+                cfg, mock=use_mock, mock_env=self.mock_env if use_mock else None
+            )
+            dd_statuses = [dd.get_status() for dd in dd_adapters]
+            dd_adapters_by_name = {s.name: a for s, a in zip(dd_statuses, dd_adapters)}
+            mtrees_by_dd = collect_mtree_telemetry(dd_statuses, dd_adapters_by_name)
+            workflows = nw.list_workflow_trees()
+            schedules = nw.list_workflow_schedules()
+            stale_savesets = nw.list_stale_savesets()
+            full_savesets = nw.list_recent_full_savesets(since=now_dt - timedelta(days=45))
+
+            comp_anomalies = audit_compression_consistency(
+                dd_statuses=dd_statuses,
+                mtrees_by_dd=mtrees_by_dd,
+                savesets=full_savesets,
+                workflows=workflows,
+                cfg=cfg.immutability_audit,
+            )
+            findings = audit_immutability_and_cleanup(
+                dd_statuses=dd_statuses,
+                mtrees_by_dd=mtrees_by_dd,
+                workflows=workflows,
+                schedules=schedules,
+                stale_savesets=stale_savesets,
+                cfg=cfg.immutability_audit,
+                now=now_dt,
+            )
+
+            def _ser(obj: Any) -> Any:
+                if isinstance(obj, datetime):
+                    return obj.isoformat()
+                if hasattr(obj, "__dataclass_fields__"):
+                    return {k: _ser(getattr(obj, k)) for k in obj.__dataclass_fields__}
+                if isinstance(obj, list):
+                    return [_ser(x) for x in obj]
+                if isinstance(obj, dict):
+                    return {k: _ser(v) for k, v in obj.items()}
+                return obj
+
+            all_mtrees = [mt for mts in mtrees_by_dd.values() for mt in mts]
+            return {
+                "instance_id": self.instance_id,
+                "audited_at": now_dt.isoformat(),
+                "mtrees_scanned": len(all_mtrees),
+                "compression_anomalies_count": len(comp_anomalies),
+                "policy_mismatches_count": sum(1 for f in findings if f.category == "POLICY_MISMATCH"),
+                "stalled_cleanups_count": sum(1 for f in findings if f.category == "MATCH_CLEANUP_STALLED"),
+                "total_blocked_gib": round(sum(f.reclaimable_or_blocked_gib for f in findings), 1),
+                "mtrees": [_ser(mt) for mt in all_mtrees],
+                "compression_anomalies": [_ser(a) for a in comp_anomalies],
+                "immutability_findings": [_ser(f) for f in findings],
+            }
+
+    def resolve_immutability(
+        self,
+        finding_id: str | None = None,
+        resolve_all: bool = False,
+        apply: bool = False,
+        strategy_override: str | None = None,
+        mock: bool | None = None,
+    ) -> dict[str, Any]:
+        """Preview (dry-run) or execute safe resolution for one or all Immutability/Stalled Cleanup findings."""
+        from smartworker.engines.immutability_engine import (
+            audit_compression_consistency,
+            audit_immutability_and_cleanup,
+            collect_mtree_telemetry,
+            resolve_all_immutability_findings,
+            resolve_immutability_finding,
+        )
+
+        use_mock = self.default_mock if mock is None else mock
+        cfg = copy.deepcopy(self.base_config)
+        now_dt = datetime.now(timezone.utc)
+
+        with self._lock:
+            nw, dd_adapters = build_adapters(
+                cfg, mock=use_mock, mock_env=self.mock_env if use_mock else None
+            )
+            dd_statuses = [dd.get_status() for dd in dd_adapters]
+            dd_adapters_by_name = {s.name: a for s, a in zip(dd_statuses, dd_adapters)}
+            mtrees_by_dd = collect_mtree_telemetry(dd_statuses, dd_adapters_by_name)
+            workflows = nw.list_workflow_trees()
+            schedules = nw.list_workflow_schedules()
+            stale_savesets = nw.list_stale_savesets()
+            full_savesets = nw.list_recent_full_savesets(since=now_dt - timedelta(days=45))
+
+            findings = audit_immutability_and_cleanup(
+                dd_statuses=dd_statuses,
+                mtrees_by_dd=mtrees_by_dd,
+                workflows=workflows,
+                schedules=schedules,
+                stale_savesets=stale_savesets,
+                cfg=cfg.immutability_audit,
+                now=now_dt,
+            )
+
+            if resolve_all:
+                results = resolve_all_immutability_findings(
+                    findings=findings,
+                    nw=nw,
+                    dd_adapters_by_name=dd_adapters_by_name,
+                    workflows=workflows,
+                    schedules=schedules,
+                    stale_savesets=stale_savesets,
+                    cfg=cfg.immutability_audit,
+                    now=now_dt,
+                    apply=apply,
+                )
+            else:
+                target = next((f for f in findings if f.finding_id == finding_id), None)
+                if target is None:
+                    raise KeyError(
+                        f"Immutability finding '{finding_id}' not found (may already be resolved)."
+                    )
+                results = [
+                    resolve_immutability_finding(
+                        finding=target,
+                        nw=nw,
+                        dd_adapters_by_name=dd_adapters_by_name,
+                        workflows=workflows,
+                        schedules=schedules,
+                        stale_savesets=stale_savesets,
+                        cfg=cfg.immutability_audit,
+                        now=now_dt,
+                        apply=apply,
+                        strategy_override=strategy_override,
+                    )
+                ]
+
+            if apply and results:
+                store = self._open_store(cfg.db_path)
+                try:
+                    store.record_immutability_resolutions(now_dt, results)
+                finally:
+                    store.close()
+
+            # Re-audit post-resolution so caller immediately sees remaining findings!
+            post_dd_statuses = [dd.get_status() for dd in dd_adapters]
+            post_mtrees_by_dd = collect_mtree_telemetry(post_dd_statuses, dd_adapters_by_name)
+            post_workflows = nw.list_workflow_trees()
+            post_schedules = nw.list_workflow_schedules()
+            post_stale = nw.list_stale_savesets()
+            post_comp = audit_compression_consistency(
+                dd_statuses=post_dd_statuses,
+                mtrees_by_dd=post_mtrees_by_dd,
+                savesets=full_savesets,
+                workflows=post_workflows,
+                cfg=cfg.immutability_audit,
+            )
+            post_findings = audit_immutability_and_cleanup(
+                dd_statuses=post_dd_statuses,
+                mtrees_by_dd=post_mtrees_by_dd,
+                workflows=post_workflows,
+                schedules=post_schedules,
+                stale_savesets=post_stale,
+                cfg=cfg.immutability_audit,
+                now=now_dt,
+            )
+
+            def _ser(obj: Any) -> Any:
+                if isinstance(obj, datetime):
+                    return obj.isoformat()
+                if hasattr(obj, "__dataclass_fields__"):
+                    return {k: _ser(getattr(obj, k)) for k in obj.__dataclass_fields__}
+                if isinstance(obj, list):
+                    return [_ser(x) for x in obj]
+                if isinstance(obj, dict):
+                    return {k: _ser(v) for k, v in obj.items()}
+                return obj
+
+            return {
+                "instance_id": self.instance_id,
+                "mode": "apply" if apply else "dry_run",
+                "resolved_count": len(results),
+                "all_ok": all(r.ok for r in results),
+                "resolutions": [_ser(r) for r in results],
+                "post_audit": {
+                    "compression_anomalies_count": len(post_comp),
+                    "policy_mismatches_count": sum(1 for f in post_findings if f.category == "POLICY_MISMATCH"),
+                    "stalled_cleanups_count": sum(1 for f in post_findings if f.category == "MATCH_CLEANUP_STALLED"),
+                    "compression_anomalies": [_ser(a) for a in post_comp],
+                    "immutability_findings": [_ser(f) for f in post_findings],
+                },
+            }
+
     def execute_cli_command(
         self,
         command_id: str,

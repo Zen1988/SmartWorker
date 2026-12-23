@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any
 
 from smartworker.adapters.base import AdapterError, DataDomainAdapter
 from smartworker.config import DataDomainNodeConfig
-from smartworker.models import DataDomainStatus
+from smartworker.models import DataDomainStatus, MTreeTelemetry
 
 BYTES_PER_GIB = 1024.0 ** 3
 
@@ -78,6 +79,50 @@ class DataDomainRestAdapter(DataDomainAdapter):
                 return json.loads(raw) if raw.strip() else {}
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             raise AdapterError(f"Data Domain REST PUT {path} failed for {self.cfg.name}: {exc}") from exc
+
+    @staticmethod
+    def _encode_mtree_id(mtree_path: str) -> str:
+        return urllib.parse.quote(mtree_path, safe="")
+
+    def list_mtree_telemetry(self) -> list[MTreeTelemetry]:
+        token = self._authenticate()
+        mtrees_raw = self._get("/rest/v2.0/dd-systems/0/mtrees", token)
+        telemetry: list[MTreeTelemetry] = []
+        for item in mtrees_raw.get("mtree", []) or []:
+            name = str(item.get("name", ""))
+            if not name:
+                continue
+            pre_bytes = float((item.get("logical_capacity") or {}).get("used", 0.0) or 0.0)
+            post_bytes = float((item.get("physical_capacity") or {}).get("used", 0.0) or 0.0)
+            pre_gib = pre_bytes / BYTES_PER_GIB
+            post_gib = post_bytes / BYTES_PER_GIB
+            rl_mode_raw = str(item.get("rl_mode", item.get("retention_lock_mode", "disabled"))).lower()
+            if "compliance" in rl_mode_raw:
+                rl_mode = "compliance"
+            elif "governance" in rl_mode_raw:
+                rl_mode = "governance"
+            else:
+                rl_mode = "disabled"
+            rl_enabled = bool(item.get("rl_enabled", rl_mode != "disabled"))
+            min_sec = item.get("rl_min_retention_period") or item.get("min_retention_period_seconds")
+            max_sec = item.get("rl_max_retention_period") or item.get("max_retention_period_seconds")
+            def_sec = item.get("rl_auto_retention_period") or item.get("default_retention_period_seconds")
+            telemetry.append(
+                MTreeTelemetry(
+                    dd_name=self.cfg.name,
+                    mtree_path=name,
+                    pre_comp_gib=pre_gib,
+                    post_comp_gib=post_gib,
+                    total_comp_ratio=(pre_gib / post_gib) if (pre_gib > 0 and post_gib > 0) else None,
+                    retention_lock_enabled=rl_enabled,
+                    retention_lock_mode=rl_mode,
+                    min_retention_days=(float(min_sec) / 86400.0) if min_sec is not None else None,
+                    max_retention_days=(float(max_sec) / 86400.0) if max_sec is not None else None,
+                    dd_default_retention_days=(float(def_sec) / 86400.0) if def_sec is not None else None,
+                    automatic_retention_lock=bool(item.get("rl_auto_lock_enabled", False)),
+                )
+            )
+        return telemetry
 
     def get_status(self) -> DataDomainStatus:
         token = self._authenticate()
@@ -158,3 +203,45 @@ class DataDomainRestAdapter(DataDomainAdapter):
             body["mtrees"] = mtrees
         self._put("/rest/v1.0/dd-systems/0/data-movement", token, body)
         return True, f"DD REST data-movement started on {self.cfg.name}"
+
+    def set_mtree_retention_lock_bounds(
+        self,
+        mtree_path: str,
+        min_days: int | None = None,
+        max_days: int | None = None,
+    ) -> tuple[bool, str]:
+        token = self._authenticate()
+        payload: dict[str, Any] = {"retention_lock_modify": {}}
+        if min_days is not None:
+            payload["retention_lock_modify"]["min_retention_period"] = int(min_days) * 86400
+        if max_days is not None:
+            payload["retention_lock_modify"]["max_retention_period"] = int(max_days) * 86400
+        mid = self._encode_mtree_id(mtree_path)
+        self._put(f"/rest/v2.0/dd-systems/0/mtrees/{mid}", token, payload)
+        return True, f"DD REST updated retention-lock bounds on {self.cfg.name}:{mtree_path}"
+
+    def revert_governance_retention_lock(
+        self,
+        mtree_path: str,
+        paths: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        token = self._authenticate()
+        mid = self._encode_mtree_id(mtree_path)
+        payload: dict[str, Any] = {"operation": "revert", "paths": paths or [mtree_path]}
+        self._put(f"/rest/v2.0/dd-systems/0/mtrees/{mid}/retention-lock", token, payload)
+        return True, f"DD REST reverted Governance retention-lock on {self.cfg.name}:{mtree_path}"
+
+    def expire_mtree_snapshots(
+        self,
+        mtree_path: str,
+        snapshot_names: list[str],
+    ) -> tuple[bool, str]:
+        token = self._authenticate()
+        for snap in snapshot_names:
+            sid = self._encode_mtree_id(snap)
+            self._put(
+                f"/rest/v1.0/dd-systems/0/snapshots/{sid}",
+                token,
+                {"operation": "expire", "mtree_name": mtree_path},
+            )
+        return True, f"DD REST expired {len(snapshot_names)} snapshot(s) on {self.cfg.name}:{mtree_path}"

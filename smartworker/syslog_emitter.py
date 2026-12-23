@@ -244,4 +244,45 @@ class SyslogEmitter:
                 )
             )
 
+        for ca in report.compression_anomalies:
+            events.append(
+                self.emit(
+                    message=ca.summary,
+                    severity="critical" if ca.severity == "CRITICAL" else "warning",
+                    msgid="COMP_ANOMALY",
+                    structured_data={
+                        "instance": instance_id,
+                        "anomaly_id": ca.anomaly_id,
+                        "dd": ca.dd_name,
+                        "mtree": ca.mtree_path,
+                        "issue_code": ca.issue_code,
+                        "actual_ratio": f"{ca.actual_comp_ratio:.2f}x",
+                        "peer_median": f"{ca.peer_median_comp_ratio:.1f}x",
+                        "immutable": str(ca.immutability_enabled).lower(),
+                    },
+                    dry_run=dry_run,
+                )
+            )
+
+        for f in report.immutability_findings:
+            events.append(
+                self.emit(
+                    message=f.summary,
+                    severity="critical" if f.severity == "CRITICAL" else "warning",
+                    msgid="IMMUTABILITY_AUDIT",
+                    structured_data={
+                        "instance": instance_id,
+                        "finding_id": f.finding_id,
+                        "dd": f.dd_name,
+                        "mtree": f.mtree_path,
+                        "category": f.category,
+                        "issue_code": f.issue_code,
+                        "mode": f.retention_lock_mode,
+                        "nw_days": f.nw_retention_days,
+                        "action": f.resolution_action,
+                    },
+                    dry_run=dry_run,
+                )
+            )
+
         return events

@@ -13,6 +13,7 @@ from smartworker.models import (
     DataDomainStatus,
     FailedJob,
     FileIndexEntry,
+    MTreeTelemetry,
     NetWorkerDevice,
     SavesetRecord,
     StaleSaveset,
@@ -145,6 +146,35 @@ class DataDomainAdapter(ABC):
         """Trigger Data Domain Cloud Tier movement (`data-movement start`)."""
         raise AdapterError(f"{self.backend_name} adapter does not implement start_data_movement")
 
+    def list_mtree_telemetry(self) -> list[MTreeTelemetry]:
+        """Return per-MTree compression, Retention Lock (immutability), and snapshot telemetry."""
+        return []
+
+    def set_mtree_retention_lock_bounds(
+        self,
+        mtree_path: str,
+        min_days: int | None = None,
+        max_days: int | None = None,
+    ) -> tuple[bool, str]:
+        """Update MTree Retention Lock min/max retention period on Data Domain."""
+        raise AdapterError(f"{self.backend_name} adapter does not implement set_mtree_retention_lock_bounds")
+
+    def revert_governance_retention_lock(
+        self,
+        mtree_path: str,
+        paths: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        """Revert Governance-mode Retention Lock on expired files (Compliance mode is never reverted)."""
+        raise AdapterError(f"{self.backend_name} adapter does not implement revert_governance_retention_lock")
+
+    def expire_mtree_snapshots(
+        self,
+        mtree_path: str,
+        snapshot_names: list[str],
+    ) -> tuple[bool, str]:
+        """Expire stale/unneeded Data Domain snapshots pinning expired blocks on an MTree."""
+        raise AdapterError(f"{self.backend_name} adapter does not implement expire_mtree_snapshots")
+
 
 class FallbackNetWorkerAdapter(NetWorkerAdapter):
     """Tries primary (REST) adapter first and falls back to secondary (CLI) on error."""
@@ -272,3 +302,28 @@ class FallbackDataDomainAdapter(DataDomainAdapter):
 
     def start_data_movement(self, mtrees: list[str] | None = None) -> tuple[bool, str]:
         return self._call("start_data_movement", mtrees)
+
+    def list_mtree_telemetry(self) -> list[MTreeTelemetry]:
+        return self._call("list_mtree_telemetry")
+
+    def set_mtree_retention_lock_bounds(
+        self,
+        mtree_path: str,
+        min_days: int | None = None,
+        max_days: int | None = None,
+    ) -> tuple[bool, str]:
+        return self._call("set_mtree_retention_lock_bounds", mtree_path, min_days, max_days)
+
+    def revert_governance_retention_lock(
+        self,
+        mtree_path: str,
+        paths: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        return self._call("revert_governance_retention_lock", mtree_path, paths)
+
+    def expire_mtree_snapshots(
+        self,
+        mtree_path: str,
+        snapshot_names: list[str],
+    ) -> tuple[bool, str]:
+        return self._call("expire_mtree_snapshots", mtree_path, snapshot_names)

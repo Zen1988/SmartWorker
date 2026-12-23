@@ -126,6 +126,19 @@ class OrchestrateSchedulesRequest(BaseModel):
     mock: bool | None = Field(default=None)
 
 
+class ImmutabilityResolveRequest(BaseModel):
+    """Dry-run preview or safe live execution for Immutability & Stalled MTree Cleanup remediation."""
+
+    finding_id: str | None = Field(default=None, description="Specific finding ID (e.g. IMM-001)")
+    resolve_all: bool = Field(default=False, description="True resolves all auto-resolvable findings safely")
+    apply: bool = Field(default=False, description="False previews remediation (dry-run); True applies safely")
+    strategy_override: str | None = Field(
+        default=None,
+        description="Optional override (e.g. 'ALIGN_MTREE_MIN_MAX' or 'ALIGN_NW_RETENTION_TO_MTREE')",
+    )
+    mock: bool | None = Field(default=None)
+
+
 class OnboardingApiRequest(BaseModel):
     """New client onboarding request — just specify how many days of recovery you want to keep!"""
 
@@ -1549,6 +1562,68 @@ def create_app(
         instance: str | None = Query(default=None),
     ) -> dict[str, Any]:
         return poll_instance_monitoring_now(_resolve_instance(manager, instance).instance_id, request, req=req)
+
+    # ---- Immutability (MTree Retention Lock), Compression Consistency & Stalled Cleanup Endpoints ----
+
+    @app.get("/api/v1/instances/{instance_id}/immutability/audit", tags=["Immutability & Compression"])
+    def get_instance_immutability_audit(
+        instance_id: str,
+        request: Request,
+        mock: bool | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """Audit MTree/saveset compression consistency (e.g., 1x vs 30x peers), DD MTree Retention Lock min/max vs NetWorker expiry, and stalled MTree cleanups."""
+        _require_perm(request, "dashboard:read")
+        return _resolve_instance(manager, instance_id).get_immutability_audit(mock=mock)
+
+    @app.post("/api/v1/instances/{instance_id}/immutability/resolve", tags=["Immutability & Compression"])
+    def resolve_instance_immutability(
+        instance_id: str,
+        req: ImmutabilityResolveRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        """Dry-run preview (`apply=false`) or safely execute (`apply=true`) remediation for immutability mismatches & stalled MTree cleanups."""
+        actor = _require_perm(request, "schedules:orchestrate" if req.apply else "dashboard:read")
+        if not req.resolve_all and not req.finding_id:
+            raise HTTPException(status_code=400, detail="Specify `finding_id` or `resolve_all=true`.")
+        try:
+            res = _resolve_instance(manager, instance_id).resolve_immutability(
+                finding_id=req.finding_id,
+                resolve_all=req.resolve_all,
+                apply=req.apply,
+                strategy_override=req.strategy_override,
+                mock=req.mock,
+            )
+            if req.apply:
+                auth_store.audit(
+                    actor.username,
+                    actor.role,
+                    "IMMUTABILITY_RESOLVE",
+                    f"{instance_id}:{req.finding_id or 'all'}",
+                    "success" if res["all_ok"] else "failure",
+                    actor.source,
+                    f"resolved={res['resolved_count']}, strategy={req.strategy_override or 'default'}",
+                )
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/immutability/audit", tags=["Immutability & Compression"])
+    def get_default_immutability_audit(
+        request: Request,
+        instance: str | None = Query(default=None),
+        mock: bool | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return get_instance_immutability_audit(_resolve_instance(manager, instance).instance_id, request, mock=mock)
+
+    @app.post("/api/v1/immutability/resolve", tags=["Immutability & Compression"])
+    def resolve_default_immutability(
+        req: ImmutabilityResolveRequest,
+        request: Request,
+        instance: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return resolve_instance_immutability(_resolve_instance(manager, instance).instance_id, req, request)
 
     @app.post("/api/v1/mock/corrupt-db", tags=["Simulator"])
     def simulate_corrupt_db(request: Request, instance: str | None = Query(default=None)) -> dict[str, Any]:
